@@ -1,6 +1,7 @@
 # Window-bound force kernels: cases and optimization ideas
 
-Notes for later experiments (2026-12-01, revised after review). Source of all numbers: the
+Notes for later experiments (2026-12-01, revised after review; Zen5c measurements in
+section 6). Source of all numbers: the
 in-core models of the paper repository (`~/repo/MD-Bench-paper2026/modeling`:
 `models/summary.json`, OSACA reports in `modeling/osaca/`, window micro-benchmark
 `modeling/insbench/window.py`, raw data in `$WORK/modeling_v2/<arch>/insbench/`).
@@ -55,6 +56,15 @@ Instructions in flight, n * CP / measured cycles per iteration.
   load, store and mask fillers decides it.
 - **Zen5c and GRACE:** no single number. The capacity grows with the share of independent
   instructions; vector and integer instructions are limited by different structures.
+- **Zen5c, kernels (measured 2026-12-01, section 6):** the dispatch-stall counters name the
+  resource. Dispatch stops because the **FP scheduler** is full in 44-55% of the cycles, and
+  because the ROB is full in under 1.5%. The binding count on Zen5c is therefore the vector
+  instructions *waiting* for operands (time from dispatch to issue), not all of n and not
+  the instructions in flight. This fits the benchmark: ready vector multiplies leave the
+  scheduler at once (vready capacity grows with f), and integer instructions use other queues.
+  It also explains why `--no-prefetch` removes 13-23% of the instructions with almost no
+  speedup on Zen5c (count C is ruled out there), and why moving work off the chain helps even
+  when it adds instructions (section 6.3).
 
 So N_win is really several capacities, N_r per resource r, and the bound should be
 `max over r of n_r * T_CP / N_r`. The paper model currently uses one number per CPU, the
@@ -121,7 +131,10 @@ How firm the "window-bound" label is:
 - **GNR:** the measurements fit one capacity (221-253 instructions in flight with all of n,
   model 98-112%), but which resource it is remains open (section 1); the benchmark alone does
   not explain the fit, since its reading (vector instructions only) gives 58-77%.
-- **Zen5c, GRACE:** a hypothesis. On Zen5c the model leaves a gap: for Argon FN both the
+- **Zen5c:** confirmed as a window limit by the stall counters (section 6.1), but the window
+  is the FP scheduler, so n * T_CP / N_win with all of n is the wrong count there (the
+  pipelined kernels run 5-16% faster with 5-23% more instructions).
+- **Zen5c (before the counters), GRACE:** a hypothesis. On Zen5c the model leaves a gap: for Argon FN both the
   port bound (16.0) and T_win (16.7) are 24% below the measured 21.9, so part of the time is
   unexplained, and estimates that end at the port bound (4.2) may be optimistic there.
   The capacity depends on the filler mix, and the mix (f = 96) was chosen with the kernels
@@ -187,6 +200,11 @@ Note on the clamp: padding atoms sit at the same point, so padding-padding pairs
 any cluster pair, not only on the diagonal. They are masked afterwards, so removing the clamp
 only matters for real atoms closer than sqrt(MIN_DISTANCE_SQ).
 
+**Zen5c, measured (6.2):** `--no-accurate-recip --no-prefetch` together give only -4 to -6.5%
+on the baseline kernels, although they remove 17-28% of the instructions; `--no-prefetch`
+alone removes 13-23% of the instructions with almost no speedup. The clamp is worth 2-4%
+once the loop is pipelined. On Zen5c the prefetches do not occupy the binding resource.
+
 ### 4.2 Software-pipeline the j-loop (most promising code change)
 
 Load the index and the coordinates of j-cluster k+1 (or k+2) while computing j-cluster k
@@ -218,6 +236,17 @@ safest candidates; Water on x86 may lose part of the gain. The Zen5c and GRACE e
 on the window hypothesis of section 2. The HN gains are larger because their index arithmetic
 is longer.
 
+**Zen5c, measured (6.3):** with the other changes of section 6 the gain is -5 to -12% (clamp
+on) and -6.6 to -15.5% (clamp off), i.e. a third to two thirds of the estimate. HN gains more
+than FN, as predicted. Two lessons from the implementation:
+- **Distance 1 changes nothing.** Loading j-cluster k+1 at the end of iteration k gives the
+  same dynamic instruction stream as loading it at the start of iteration k+1, so the
+  out-of-order core sees no difference. The index has to be loaded **two** iterations ahead
+  and the coordinates **one** ahead.
+- The estimate scales the measured time by T_CP'/T_CP, as if all of n counted. On Zen5c only
+  the waiting vector instructions count, and the chain from r^2 to the force still keeps
+  most of them waiting, so the estimate is too optimistic there.
+
 ### 4.3 Shorten the arithmetic chain
 
 - **Reassociate the force:** `F = 48 eps sr6 (sr6 - 0.5) sr2`. Computing `48 eps sr2` in
@@ -230,6 +259,12 @@ is longer.
   experiment only.
 - **GRACE Water VL (scalar):** compute in single precision (no `fcvt` to double around
   `fsqrt`/`fdiv`): removes most of the 43-cycle head of the chain.
+
+**Zen5c, measured (6.3, 6.4):** the reassociated force gives nothing, because `-ffast-math`
+reassociates it back (clang already computes r^-8 in parallel). Moving the HN j-force update
+(and the scaling of the force by the distance) one iteration later, out of the chain of the
+current j-cluster, helps HN. A shorter Ewald correction (Estrin form of the denominator,
+no masking before the correction) helps Water.
 
 ### 4.4 Reduce the instructions per iteration (n)
 
@@ -252,6 +287,10 @@ The masked/unmasked split already exists (`force_lj_2xnn.c:169` masked, `:201` u
 diagonal masks are loaded only in the masked loop and the exclusion masks are skipped in the
 unmasked one. What remains in the unmasked loop is the clamp (4.1) and the validity masks.
 
+**Zen5c, measured (6.3):** the j-validity mask was dropped from the unmasked loops (padding
+j-atoms sit at `CLUSTER_PAD_COORD` and fail the cutoff test); `valid_i` stays. Part of the
+final gain; on its own it is small, as expected when n is not the binding count.
+
 ### 4.5 Unrolling factor (UNROLL_I / UNROLL_J, cluster geometry)
 
 Under the window bound, reducing the unrolling has no first-order benefit:
@@ -270,6 +309,9 @@ disappear. The **4xN layout** (`force_lj_4xn.c`, AVX2 only on x86, `force.h:132`
 instructions per pair at once. It is a cheap, clean test of n per pair, but not of the
 "fewer i-rows" argument of this section.
 
+**Zen5c, measured (6.4):** the AVX2 4xN kernel is 1.6-2.2x slower than 2xNN. Unrolling the
+j-loop by 2 helped only the gcc build.
+
 ### 4.6 SMT as a test of the window hypothesis
 
 GNR and Zen5c have two hardware threads per core. Whether the binding resource is shared or
@@ -278,6 +320,9 @@ throughput gain** from a second thread. Running 1 vs 2 threads on one physical c
 therefore a test of the hypothesis: no gain supports it; a clear gain means something else
 (pure latency without a capacity limit, branches) limits the kernel. Most useful on Zen5c,
 where the window label is least firm.
+
+Not possible on the Helma Zen5c nodes (SMT is off). The stall counters of section 6.1 answer
+the question there instead.
 
 ## 5. Experiments
 
@@ -299,3 +344,192 @@ where the window label is least firm.
    instead of validity masks, hoisted `valid_i`.
 6. **Layout (4.5):** 4xN vs 2xNN on GNR and Zen5c, Argon and Water.
 7. **SMT (4.6):** 1 vs 2 threads on one physical core, GNR and Zen5c.
+
+Status (2026-12-01): 1, 3, 4, 5 and 6 done on Zen5c (section 6); 7 not possible there (SMT
+off). Open: 2, everything on GNR and GRACE, and the SVE version of 4.
+
+## 6. Zen5c results (2026-12-01)
+
+Helma, AMD EPYC 9965 (Zen5c, 2 x 192 cores, SMT off, 16 cores per L3, 4 NUMA domains per
+socket). The four Zen5c cases of section 2 with the same inputs, compilers and kernels
+(2xNN, AVX-512, single precision, `ENABLE_OPENMP=false`, `ENABLE_LIKWID=true`). The kept
+code changes are in commit fae62e5. Scripts, raw data and every tried variant (as
+`all_experiments.patch`) are in `$WORK/window_opt/`.
+
+Timing: `likwid-perfctr -C <core> -g FLOPS_SP -m`, region `force`, one pinned core, best of 5,
+cycles per j-cluster = force-region cycles / j-cluster iterations of all calls. Concurrent
+runs were placed on different NUMA domains (core 48 k), because the Water neighbor list does
+not fit into one L3 and runs sharing an L3 disturb each other. The baselines reproduce the
+paper within 2% (21.8 / 35.1 / 52.1 / 66.0 cycles per j-cluster).
+
+### 6.1 Which resource binds: dispatch-stall counters
+
+What is measured is not the pressure (average occupancy) of a buffer, but how often each
+buffer was **full enough to stop dispatch**. Zen5 counts, per back-end resource, the cycles in
+which dispatch was blocked because that resource had no free entry:
+
+| LIKWID event | AMD event / mask | Resource |
+|---|---|---|
+| `DISPATCH_RESOURCE_STALL_CYCLES_1_FP_SCHEDULER` | 0xAE / 0x40 | FP scheduler |
+| `DISPATCH_RESOURCE_STALL_CYCLES_2_RETIRE_TOKEN_STALL` | 0xAF / 0x20 | ROB (retire tokens are ROB entries) |
+| `DISPATCH_RESOURCE_STALL_CYCLES_1_INT_REGFILE` | 0xAE / 0x01 | integer register file |
+| `DISPATCH_RESOURCE_STALL_CYCLES_1_LOAD_QUEUE` / `_STORE_QUEUE` | 0xAE / 0x02, 0x04 | load / store queue |
+| `DISPATCH_RESOURCE_STALL_CYCLES_2_AL_TOKEN_STALL` / `_AG_TOKEN_STALL` | 0xAF / 0x01, 0x02 | integer ALU / AGU schedulers |
+| `DISPATCH_STALLS_PER_SLOT_FRONTEND` / `_BACKEND` | 0x1A0 | empty dispatch slots per cycle, by cause |
+
+Each count is divided by `ACTUAL_CPU_CLOCK` (core cycles, fixed counter): "FP scheduler 44%"
+means that in 44% of the core cycles dispatch stopped because the FP scheduler was full. The
+slot counts are divided by 8 x cycles (8 dispatch slots per cycle).
+
+How it was run (`$WORK/window_opt/stall.sh`): the binary under `likwid-perfctr` with a custom
+event string, the `force` marker region (only the force kernel is counted), one thread pinned
+to one core, the same inputs as the timing runs. Zen5 has 6 programmable counters, so each case
+runs twice with two event sets:
+
+```
+likwid-perfctr -C <core> -m -g "ACTUAL_CPU_CLOCK:FIXC1,
+  DISPATCH_RESOURCE_STALL_CYCLES_1_FP_SCHEDULER:PMC0,
+  DISPATCH_RESOURCE_STALL_CYCLES_2_RETIRE_TOKEN_STALL:PMC1,
+  DISPATCH_RESOURCE_STALL_CYCLES_1_INT_REGFILE:PMC2,
+  DISPATCH_RESOURCE_STALL_CYCLES_1_LOAD_QUEUE:PMC3,
+  DISPATCH_RESOURCE_STALL_CYCLES_1_STORE_QUEUE:PMC4,
+  FP_DISPATCH_FAULTS_YMM_FILL:PMC5" ./md <args>
+likwid-perfctr -C <core> -m -g "ACTUAL_CPU_CLOCK:FIXC1,
+  DISPATCH_RESOURCE_STALL_CYCLES_2_AL_TOKEN_STALL:PMC0,
+  DISPATCH_RESOURCE_STALL_CYCLES_2_AG_TOKEN_STALL:PMC1,
+  ADDITIONAL_DISPATCH_RESOURCE_STALLS:PMC2,
+  DISPATCH_STALLS_PER_SLOT_FRONTEND:PMC3,
+  DISPATCH_STALLS_PER_SLOT_BACKEND:PMC4,
+  FP_DISPATCH_FAULTS_YMM_SPILL:PMC5" ./md <args>
+```
+
+Results (% of core cycles; slots: % of dispatch slots). Integer register file, store queue,
+ALU scheduler and the YMM fill/spill faults are 0.0% everywhere and left out.
+
+| Case | Build | FP scheduler | ROB | Load queue | AGU sched. | Backend slots | Frontend slots |
+|---|---|---|---|---|---|---|---|
+| Argon FN, aocc | baseline | 43.7 | 1.2 | 0.0 | 0.0 | 47.7 | 0.7 |
+| | pipelined | 23.4 | 16.2 | 0.0 | 0.0 | 40.9 | 0.7 |
+| Argon HN, icx | baseline | 47.0 | 0.7 | 0.0 | 0.0 | 49.6 | 1.7 |
+| | pipelined + deferred tail | 18.9 | 16.4 | 0.0 | 0.1 | 35.8 | 1.7 |
+| | icx cliff (reassociated force) | 64.1 | 0.4 | 0.0 | 0.0 | 66.0 | 1.0 |
+| Water FN, icx | baseline | 53.9 | 0.5 | 0.0 | 0.1 | 55.9 | 0.8 |
+| | best development build | 44.4 | 2.3 | 0.1 | 0.1 | 49.8 | 1.2 |
+| | icx cliff (deferred j-update) | 68.6 | 1.1 | 0.0 | 0.0 | 70.8 | 0.5 |
+| Water HN, gcc | baseline | 54.7 | 1.3 | 0.1 | 0.1 | 58.3 | 1.8 |
+| | pipelined + deferred tail + fast Ewald | 41.3 | 2.8 | 0.3 | 0.1 | 47.4 | 2.2 |
+
+The "pipelined" rows are development builds with the same changes as section 6.3 (macro
+variants of `all_experiments.patch`), not the exact final code.
+
+Reading:
+- The FP scheduler is the binding resource of all four baselines (44-55% of the cycles); the
+  ROB is full in under 1.5%, loads, stores, integer queues and the frontend are negligible.
+  The FP scheduler plus the ROB account for nearly all backend-stalled dispatch slots.
+- The counters move with every change in the expected direction: down with pipelining (and
+  the ROB rises to 16% in Argon, so the limit is now shared by two resources), up in the icx
+  slowdowns (64-69% with almost the same instruction count).
+- An entry of the FP scheduler is occupied from dispatch to issue, i.e. while the vector
+  instruction **waits** for its operands. So the window count on Zen5c is the sum over vector
+  instructions of their waiting time, which depends on where in the chain they sit, not only
+  on how many there are. This is why removing instructions that do not wait (prefetches, the
+  Newton step) gives little, and moving the head of the chain one iteration earlier gives most.
+
+Limits of the method:
+- **Fullness, not occupancy.** The counters say which resource ran out first when dispatch
+  stopped, which decides the bottleneck, but not the average number of entries in use. The
+  capacity of the FP scheduler and how many entries a loop keeps busy still need a window
+  benchmark whose fillers are vector instructions that wait on the chain (experiment 5.2).
+- **Incomplete list.** LIKWID has no event for a full vector register file, so it is not
+  measured. The FP-scheduler event may include the non-scheduling queue in front of the FP
+  scheduler; the AMD documentation does not separate them.
+- **Overlap.** Several resources can be full in the same cycle, so the percentages are not a
+  breakdown and need not add up to the backend-stalled share.
+- **One run per event set** (not best of 5). The baseline cycle counts agree with the timed
+  runs within about 1%, small next to the differences used here (44-55% vs < 1.5%).
+
+### 6.2 Existing switches
+
+Cycles per j-cluster, change vs the baseline (accurate reciprocal, prefetch on, clamp on):
+
+| Build | Argon FN aocc | Argon HN icx | Water FN icx | Water HN gcc |
+|---|---|---|---|---|
+| baseline | 21.76 | 35.06 | 52.08 | 66.01 |
+| baseline, `--no-accurate-recip --no-prefetch` | 20.34 (-6.5%) | 33.65 (-4.0%) | 48.91 (-6.1%) | 62.45 (-5.4%) |
+| instructions removed by the two switches | -28% | -25% | -20% | -17% |
+
+`--no-prefetch` alone removes 13-23% of the instructions with almost no speedup: on Zen5c the
+prefetches do not occupy the binding resource (count C of section 1 is ruled out there).
+
+### 6.3 Code changes that worked (kept)
+
+All in the unmasked loops of `force_lj_2xnn.c` (AVX-512 2xNN), except the Ewald change, which
+is in `coulomb.h` / `pair_rows.h` and affects every kernel using it:
+
+1. **Software pipelining of the j-loads** (`JPipe` helpers). The neighbor index is loaded two
+   iterations ahead and the j-coordinates one iteration ahead; charges, types and ids of the
+   current j-cluster are loaded at the start of its iteration. The address chain (index load,
+   address, coordinate load) leaves the per-iteration chain.
+2. **Deferred tail.** `pairForcesUnscaled()` returns the distances and force/r; multiplying
+   them (`scalePairForces()`), the i-force accumulation and (HN) the j-force update of
+   j-cluster k are done in iteration k+1, after the new j-cluster has started. A zeroed
+   dummy j-force buffer handles the first iteration and non-local j-clusters; the last one is
+   finished after the loop. The other kernels call `pairForces()`, which does both at once.
+3. **No j-validity mask in the unmasked loops.** Padding j-atoms sit at `CLUSTER_PAD_COORD`
+   and fail the cutoff test; `valid_i` stays.
+4. **Shorter Ewald chain (Water).** The Estrin form of the denominator polynomial of
+   `pmeForceCorrectionSimd` (two dependent FMAs after z^4 instead of three), and the Coulomb
+   force is computed from the unmasked beta^2 r^2 and masked once at the end.
+
+Result (best of 5, change vs the baseline above; instructions in brackets):
+
+| Build | Argon FN aocc | Argon HN icx | Water FN icx | Water HN gcc |
+|---|---|---|---|---|
+| final, clamp on (default) | 20.69 (-4.9%) [+23%] | 30.81 (-12.1%) [+10%] | 48.83 (-6.2%) [+15%] | 58.38 (-11.6%) [+7%] |
+| final, `CLUSTER_RSQ_CLAMP=false` | 20.33 (-6.6%) [+20%] | 29.74 (-15.2%) [+8%] | 48.89 (-6.1%) [+13%] | 55.78 (-15.5%) [+5%] |
+| final, clamp off, `--no-accurate-recip --no-prefetch` | 18.50 (-15.0%) | 27.87 (-20.5%) | 47.00 (-9.8%) | 53.83 (-18.5%) |
+| estimate of 4.2 (pipelining only) | -27% | -32% | -18% | -19% |
+
+- The kernels are faster with **more** instructions: on Zen5c, n is not the right count.
+- HN gains more than FN (the deferred j-force update and the longer HN index chain).
+- The estimate of 4.2 is 2-5x too optimistic: it assumes that all of n occupies the window, so
+  that shortening T_CP shortens every instruction's stay. Only the waiting vector instructions
+  count, and the chain from r^2 to the force still keeps most of them waiting.
+- On top of the code changes (clamp off), the switches of 6.2 give -9.0% (Argon FN), -6.3%
+  (Argon HN), -3.9% (Water FN) and -3.5% (Water HN), about as much as on the baseline.
+
+Correctness: forces from `--dump-forces` agree with the baseline within 3e-7 (relative), up
+to 1.9e-6 with gcc and the clamp off. The AVX2 4xN kernel (which uses the shared
+`pairForces()` and Ewald code) was checked too. The final-state thermo output was not used:
+it is stale in cluster-pair builds (known bug).
+
+### 6.4 What did not work
+
+| Change | Result | Why |
+|---|---|---|
+| Pipelining with distance 1 (load k+1 at the end of iteration k) | no change | same dynamic instruction stream as loading it at the start of k+1 |
+| Reassociated LJ force (4.3), FMS form, compiler barriers ("launder") | no change, or icx cliffs | `-ffast-math` reassociates back; clang already computes r^-8 in parallel |
+| Exact division (`vdivps`) instead of `vrcp14ps` + Newton | +11% | long-latency op at the head of the chain |
+| Unrolling the j-loop by 2 | helps only gcc | not investigated |
+| AVX2 4xN layout (4.5) | 1.6-2.2x slower | half the work per instruction, same chain |
+
+**icx cliffs.** Several single changes made the icx builds 30-47% slower, reproducibly, with
+nearly the same instruction count; the FP-scheduler stalls rise to 64-69% (6.1). The order in
+which icx schedules the loop decides how long the vector instructions wait. Single-change
+results with icx are therefore unreliable; check them with the stall counters.
+
+### 6.5 Consequences for the model
+
+- On Zen5c the window is the FP scheduler: the bound should count the vector instructions
+  that wait (time from dispatch to issue), n_FP,wait, against the FP-scheduler capacity, not
+  all of n against one N_win. Instructions that issue at once (prefetches, address arithmetic,
+  integer ops) do not count.
+- The vready capacity at f = 96 used in the paper model (322 on Zen5c) mixes waiting and
+  ready instructions; a filler of vector instructions that wait on the chain gives the
+  capacity that matches the kernels (experiment 5.2).
+- Instruction order matters, not only counts: two loops with the same n and T_CP can occupy
+  the FP scheduler differently (icx cliffs). A per-instruction estimate (sum over vector
+  instructions of the cycles from dispatch to their operands being ready, e.g. from the OSACA
+  dependency graph) is the natural next step.
+- After pipelining, the ROB also stalls dispatch (16% in Argon), so the bound becomes the
+  maximum over two resources, as section 1 anticipated (max over r of n_r * T_CP / N_r).
