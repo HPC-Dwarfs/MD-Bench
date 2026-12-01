@@ -70,14 +70,14 @@ static inline MD_SIMD_FLOAT pmeForceCorrectionSimd(MD_SIMD_FLOAT z2)
     const MD_SIMD_FLOAT z4 = simd_real_mul(z2, z2);
 #define C(x) simd_real_broadcast((MD_FLOAT)(x))
 #if PRECISION == 1
-    MD_SIMD_FLOAT polyFD0 = simd_real_fma(C(0.0011193462567257629232),
-        z4,
+    // Estrin form (1 + d z2) + z4 (b + c z2) + a z8: two FMAs after z4 instead of three
+    const MD_SIMD_FLOAT z8 = simd_real_mul(z4, z4);
+    MD_SIMD_FLOAT polyFD0  = simd_real_fma(C(0.50736591960530292870), z2, C(1.0));
+    MD_SIMD_FLOAT polyFD1  = simd_real_fma(C(0.014866955030185295499),
+        z2,
         C(0.11583842382862377919));
-    MD_SIMD_FLOAT polyFD1 = simd_real_fma(C(0.014866955030185295499),
-        z4,
-        C(0.50736591960530292870));
-    polyFD0               = simd_real_fma(polyFD0, z4, C(1.0));
-    polyFD0               = simd_real_fma(polyFD1, z2, polyFD0);
+    polyFD0 = simd_real_fma(polyFD1, z4, polyFD0);
+    polyFD0 = simd_real_fma(C(0.0011193462567257629232), z8, polyFD0);
 
     MD_SIMD_FLOAT polyFN0 = simd_real_fma(C(-1.7357322914161492954e-8),
         z4,

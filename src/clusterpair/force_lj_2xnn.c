@@ -93,6 +93,85 @@ static inline JData load2xnnJData(const Atom* atom, const int cj)
     return jd;
 }
 
+// Coordinates of the j-cluster only
+static inline void load2xnnJCoords(JData* jd, const Atom* atom, const int cj)
+{
+    MD_FLOAT* cj_x = &atom->cl_x[CJ_VECTOR3_BASE_INDEX(cj)];
+    jd->x          = simd_real_load_h_duplicate(&cj_x[CL_X_INDEX_3D(0)]);
+    jd->y          = simd_real_load_h_duplicate(&cj_x[CL_Y_INDEX_3D(0)]);
+    jd->z          = simd_real_load_h_duplicate(&cj_x[CL_Z_INDEX_3D(0)]);
+}
+
+// Everything of the j-cluster but the coordinates
+static inline void load2xnnJRest(JData* jd, const Atom* atom, const int cj)
+{
+    const int sca = CJ_SCALAR_BASE_INDEX(cj);
+#if COULOMB_RULE != COULOMB_NONE
+    jd->q = simd_real_load_h_duplicate(&atom->cl_q[sca]);
+#endif
+#if LJ_COMB_RULE == LJ_COMB_GEOM
+    jd->a6  = simd_real_load_h_duplicate(&atom->cl_sqrt6c6[sca]);
+    jd->b12 = simd_real_load_h_duplicate(&atom->cl_sqrt12c12[sca]);
+#elif LJ_COMB_RULE == LJ_COMB_MATRIX
+    jd->type = simd_i32_load_h_duplicate(&atom->cl_t[sca]);
+#endif
+#if KERNEL_EXCL
+    jd->mol = simd_i32_load_h_duplicate(&atom->cl_mol[sca]);
+#endif
+    jd->id = simd_i32_load_h_duplicate(&atom->cl_id[sca]);
+    (void)sca;
+}
+
+// Software pipeline of the unmasked j-loop: the index is loaded two entries ahead and the
+// coordinates one entry ahead, so the pair math of an entry does not wait for its loads
+typedef struct {
+    int cj, cj_next; // entries k and k + 1
+    JData jd;        // coordinates of entry k
+} JPipe;
+
+// Index of entry k, the last entry stands in for those past the end of the list
+MD_ALWAYS_INLINE int jPipeIndex(
+    const Neighbor* neighbor, const int ci, const int nbM, const int k, const int ke)
+{
+    return neighs(neighbor->neighbors, ci, (k < ke ? k : ke - 1), nbM, neighbor);
+}
+
+MD_ALWAYS_INLINE void jPipeStart(JPipe* jp,
+    const Atom* atom,
+    const Neighbor* neighbor,
+    const int ci,
+    const int nbM,
+    const int kb,
+    const int ke)
+{
+    jp->cj      = 0;
+    jp->cj_next = 0;
+    if (kb < ke) {
+        jp->cj      = jPipeIndex(neighbor, ci, nbM, kb, ke);
+        jp->cj_next = jPipeIndex(neighbor, ci, nbM, kb + 1, ke);
+        load2xnnJCoords(&jp->jd, atom, jp->cj);
+    }
+}
+
+// j-data and index (*cj) of entry k; starts the loads of entries k + 1 and k + 2
+MD_ALWAYS_INLINE JData jPipeAdvance(JPipe* jp,
+    int* cj,
+    const Atom* atom,
+    const Neighbor* neighbor,
+    const int ci,
+    const int nbM,
+    const int k,
+    const int ke)
+{
+    JData jd = jp->jd;
+    *cj      = jp->cj;
+    load2xnnJRest(&jd, atom, *cj);
+    jp->cj      = jp->cj_next;
+    jp->cj_next = jPipeIndex(neighbor, ci, nbM, k + 2, ke);
+    load2xnnJCoords(&jp->jd, atom, jp->cj);
+    return jd;
+}
+
 /* Rows of one entry of the diagonal mask table (the entries are selected by which
  * of the i-cluster halves is the j-cluster). */
 #define DIAG_MASK_ROWS (CLUSTER_M / 2)
@@ -198,6 +277,18 @@ MD_ALWAYS_INLINE void iClusterHalf2xnn(Parameter* param,
         }
     }
 
+    // Unmasked loop: pipelined loads (JPipe), and the tail of each entry (forces times
+    // distances, i-force sums, j-force update) after the pair math of the next entry, so
+    // these instructions do not wait in the scheduler for the whole chain of their entry
+    PairForces prev;
+    prev.tx = rowsZero();
+    prev.ty = rowsZero();
+    prev.tz = rowsZero();
+    prev.fs = rowsZero();
+    MD_FLOAT jf_dummy[3 * CLUSTER_N] __attribute__((aligned(64))) = { 0.0 };
+    MD_FLOAT* prev_jf = jf_dummy; // ghost j-clusters get no reaction force
+    JPipe jp;
+    jPipeStart(&jp, atom, neighbor, ci, nbM, numneighs_masked, unmasked_inner_end);
     for (int k = numneighs_masked; k < unmasked_inner_end; k++) {
         prefetchAhead(atom,
             neighbor,
@@ -208,19 +299,30 @@ MD_ALWAYS_INLINE void iClusterHalf2xnn(Parameter* param,
             numneighs_masked,
             numneighs_inner_masked,
             f);
-        const int cj   = neighs(neighbor->neighbors, ci, k, nbM, neighbor);
-        const JData jd = load2xnnJData(atom, cj);
-        const PairForces p =
-            pairForces((CLUSTER_M / 2), nrlj, energy, &ir, &jd, NULL, 0, pc, atom);
+        int cj;
+        const JData jd = jPipeAdvance(
+            &jp, &cj, atom, neighbor, ci, nbM, k, unmasked_inner_end);
+        const PairForces p = pairForcesUnscaled(
+            (CLUSTER_M / 2), nrlj, energy, &ir, &jd, NULL, 0, pc, atom);
 
-        accumulateForces((CLUSTER_M / 2), &fx, &fy, &fz, &p);
-        if (cj < nlocal_clusters || param->method) {
-            decrementJForces(&f[CJ_VECTOR3_BASE_INDEX(cj)], &p);
-            if (energy) accumulateEnergies((CLUSTER_M / 2), &e, &p);
-        } else if (energy) {
-            accumulateEnergies((CLUSTER_M / 2), &e_half, &p);
+        scalePairForces((CLUSTER_M / 2), &prev);
+        accumulateForces((CLUSTER_M / 2), &fx, &fy, &fz, &prev);
+        decrementJForces(prev_jf, &prev);
+
+        const int jlocal = cj < nlocal_clusters || param->method;
+        if (energy) {
+            if (jlocal) {
+                accumulateEnergies((CLUSTER_M / 2), &e, &p);
+            } else {
+                accumulateEnergies((CLUSTER_M / 2), &e_half, &p);
+            }
         }
+        prev    = p;
+        prev_jf = jlocal ? &f[CJ_VECTOR3_BASE_INDEX(cj)] : jf_dummy;
     }
+    scalePairForces((CLUSTER_M / 2), &prev);
+    accumulateForces((CLUSTER_M / 2), &fx, &fy, &fz, &prev);
+    decrementJForces(prev_jf, &prev);
 
     incrementIForces(ci_f, &fx, &fy, &fz);
     if (energy) {
@@ -385,6 +487,15 @@ MD_ALWAYS_INLINE void iClusterFull2xnn(Atom* atom,
         if (energy) accumulateEnergies((CLUSTER_M / 2), &e, &p);
     }
 
+    // Unmasked loop: pipelined loads (JPipe), and the tail of each entry (forces times
+    // distances, i-force sums) after the pair math of the next entry
+    PairForces prev;
+    prev.tx = rowsZero();
+    prev.ty = rowsZero();
+    prev.tz = rowsZero();
+    prev.fs = rowsZero();
+    JPipe jp;
+    jPipeStart(&jp, atom, neighbor, ci, nbM, numneighs_masked, unmasked_inner_end);
     for (int k = numneighs_masked; k < unmasked_inner_end; k++) {
         prefetchAhead(atom,
             neighbor,
@@ -395,14 +506,20 @@ MD_ALWAYS_INLINE void iClusterFull2xnn(Atom* atom,
             numneighs_masked,
             numneighs_inner_masked,
             NULL);
-        const int cj   = neighs(neighbor->neighbors, ci, k, nbM, neighbor);
-        const JData jd = load2xnnJData(atom, cj);
-        const PairForces p =
-            pairForces((CLUSTER_M / 2), nrlj, energy, &ir, &jd, NULL, 0, pc, atom);
+        int cj;
+        const JData jd = jPipeAdvance(
+            &jp, &cj, atom, neighbor, ci, nbM, k, unmasked_inner_end);
+        const PairForces p = pairForcesUnscaled(
+            (CLUSTER_M / 2), nrlj, energy, &ir, &jd, NULL, 0, pc, atom);
+        (void)cj;
 
-        accumulateForces((CLUSTER_M / 2), &fx, &fy, &fz, &p);
+        scalePairForces((CLUSTER_M / 2), &prev);
+        accumulateForces((CLUSTER_M / 2), &fx, &fy, &fz, &prev);
         if (energy) accumulateEnergies((CLUSTER_M / 2), &e, &p);
+        prev = p;
     }
+    scalePairForces((CLUSTER_M / 2), &prev);
+    accumulateForces((CLUSTER_M / 2), &fx, &fy, &fz, &prev);
 
     incrementIForces(ci_f, &fx, &fy, &fz);
     // A full list has every pair twice

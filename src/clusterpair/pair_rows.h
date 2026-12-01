@@ -96,6 +96,7 @@ typedef struct {
 typedef struct {
     Rows tx, ty, tz;
     Rows vc, vlj;
+    Rows fs; // pairForcesUnscaled(): force / r, tx/ty/tz hold the distances
 } PairForces;
 
 static inline PairConstants pairConstants(const Parameter* param)
@@ -141,6 +142,16 @@ MD_ALWAYS_INLINE MD_SIMD_FLOAT rowsSum(const int nr, Rows a)
     return sum;
 }
 
+// Turns the result of pairForcesUnscaled() into forces: distance times force / r
+MD_ALWAYS_INLINE void scalePairForces(const int nr, PairForces* p)
+{
+    for (int r = 0; r < nr; r++) {
+        p->tx.v[r] = simd_real_mul(p->tx.v[r], p->fs.v[r]);
+        p->ty.v[r] = simd_real_mul(p->ty.v[r], p->fs.v[r]);
+        p->tz.v[r] = simd_real_mul(p->tz.v[r], p->fs.v[r]);
+    }
+}
+
 /* Adds the forces of a cluster pair to the i-forces of the rows */
 MD_ALWAYS_INLINE void accumulateForces(
     const int nr, Rows* fx, Rows* fy, Rows* fz, const PairForces* p)
@@ -156,8 +167,9 @@ MD_ALWAYS_INLINE void accumulateForces(
  * j-vector; diag is the mask of the pairs to skip because they are the pair of an atom
  * with itself or already counted from the other side (NULL for none) and excl selects
  * the molecular exclusions */
-// nrlj: rows with LJ (half-LJ i-clusters have nr / 2); energy: also compute energies
-MD_ALWAYS_INLINE PairForces pairForces(const int nr,
+// nrlj: rows with LJ (half-LJ i-clusters have nr / 2); energy: also compute energies.
+// Returns the distances in tx/ty/tz and force / r in fs, scalePairForces() multiplies them
+MD_ALWAYS_INLINE PairForces pairForcesUnscaled(const int nr,
     const int nrlj,
     const int energy,
     const IRows* ir,
@@ -210,6 +222,11 @@ MD_ALWAYS_INLINE PairForces pairForces(const int nr,
         }
         const MD_SIMD_MASK valid_i = simd_mask_not(
             simd_mask_i32_cond_eq(ir->id.v[r], simd_i32_broadcast(-1)));
+        // Unmasked loop: padding j-atoms sit at CLUSTER_PAD_COORD and fail the cut-off test
+        if (diag == NULL) {
+            wm.v[r] = simd_mask_and(wm.v[r], valid_i);
+            continue;
+        }
         const MD_SIMD_MASK valid_j = simd_mask_not(
             simd_mask_i32_cond_eq(jd->id, simd_i32_broadcast(-1)));
         wm.v[r] = simd_mask_and(wm.v[r], simd_mask_and(valid_i, valid_j));
@@ -293,18 +310,19 @@ MD_ALWAYS_INLINE PairForces pairForces(const int nr,
         }
     }
 #elif COULOMB_RULE == COULOMB_EWALD
-    Rows brsq, ewc;
+    Rows brsq;
+    // The correction starts from the unmasked r^2 (the cut-off compare is not on its
+    // chain), beta goes into beta^3 r^2 alongside, the force is masked at the end
     for (int r = 0; r < nr; r++) {
-        brsq.v[r] = simd_real_mul(pc->cs.beta2,
-            simd_real_select_by_mask(rsq.v[r], wm.v[r]));
+        brsq.v[r] = simd_real_mul(pc->cs.beta2, rsq.v[r]);
     }
     for (int r = 0; r < nr; r++) {
-        ewc.v[r] = simd_real_mul(pc->cs.beta, pmeForceCorrectionSimd(brsq.v[r]));
-    }
-    for (int r = 0; r < nr; r++) {
-        fcoul.v[r] = simd_real_mul(simd_real_mul(ir->q.v[r], jd->q),
-            simd_real_mul(simd_real_fma(ewc.v[r], brsq.v[r], rinv_coul.v[r]),
+        const MD_SIMD_FLOAT bbrsq = simd_real_mul(pc->cs.beta, brsq.v[r]);
+        fcoul.v[r]                = simd_real_mul(simd_real_mul(ir->q.v[r], jd->q),
+            simd_real_mul(
+                simd_real_fma(pmeForceCorrectionSimd(brsq.v[r]), bbrsq, rinv_coul.v[r]),
                 rinvsq.v[r]));
+        fcoul.v[r] = simd_real_select_by_mask(fcoul.v[r], wm.v[r]);
     }
     if (energy) {
         // qq (1/r - erf(beta r)/r), masked for the cut-off and the diagonal
@@ -350,17 +368,32 @@ MD_ALWAYS_INLINE PairForces pairForces(const int nr,
 
     // The padding atoms of a cluster are far away but finite (CLUSTER_PAD_COORD) and the
     // distance is clamped, so the force of a masked pair is exactly zero
-    for (int r = 0; r < nr; r++) {
-        out.tx.v[r] = simd_real_mul(dx.v[r], force.v[r]);
-        out.ty.v[r] = simd_real_mul(dy.v[r], force.v[r]);
-        out.tz.v[r] = simd_real_mul(dz.v[r], force.v[r]);
-    }
+    out.tx = dx;
+    out.ty = dy;
+    out.tz = dz;
+    out.fs = force;
 
     (void)atom;
     (void)excl;
     (void)pc;
     (void)energy;
     return out;
+}
+
+// Forces of the pairs (distance times force / r), see pairForcesUnscaled()
+MD_ALWAYS_INLINE PairForces pairForces(const int nr,
+    const int nrlj,
+    const int energy,
+    const IRows* ir,
+    const JData* jd,
+    const RowMasks* diag,
+    const int excl,
+    const PairConstants* pc,
+    const Atom* atom)
+{
+    PairForces p = pairForcesUnscaled(nr, nrlj, energy, ir, jd, diag, excl, pc, atom);
+    scalePairForces(nr, &p);
+    return p;
 }
 
 // Coulomb and LJ energies of the rows, summed per i-cluster and reduced once
