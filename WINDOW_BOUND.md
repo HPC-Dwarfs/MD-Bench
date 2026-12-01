@@ -51,7 +51,7 @@ Instructions in flight, n * CP / measured cycles per iteration.
   with branches and prefetches excluded, 221-253 with all of n). The kernels' integer
   instructions are mostly loads (index loads, stack reloads, load-op forms: 14-70 memory
   references per iteration), unlike the benchmark's fillers. Which resource the kernels fill
-  (vector registers plus load buffer, an allocation limit, ...) is open; experiment 5.6 with
+  (vector registers plus load buffer, an allocation limit, ...) is open; experiment 5.2 with
   load, store and mask fillers decides it.
 - **Zen5c and GRACE:** no single number. The capacity grows with the share of independent
   instructions; vector and integer instructions are limited by different structures.
@@ -59,14 +59,19 @@ Instructions in flight, n * CP / measured cycles per iteration.
 So N_win is really several capacities, N_r per resource r, and the bound should be
 `max over r of n_r * T_CP / N_r`. The paper model currently uses one number per CPU, the
 vready capacity at f = 96: GNR 226, Zen5c 322, GRACE 230. The choice of f is a free parameter;
-on GNR it does not matter (flat), on Zen5c and GRACE it does. With it the model predicts the
-cluster-pair kernels of Argon and Water at 98-112% (GNR), 76-104% (Zen5c) and 105-137%
-(GRACE, the 137% is Water HN).
+on GNR it does not matter (flat), on Zen5c and GRACE it does.
 
-What this means for the strategies: the model uses all of n, which fits the measurements;
-if instead only vector-destination instructions count (the benchmark's reading), removing
-integer instructions (prefetches, index arithmetic) gains nothing on GNR except through T_CP.
-The free switch `--no-prefetch` (4.1) tells the two readings apart.
+What this means for the strategies: three ways of counting the kernels' instructions,
+
+| Count | In flight (GNR kernels) | Fits? |
+|---|---|---|
+| A: vector destination only (the benchmark's reading) | 129-170 | no (58-77%) |
+| B: vector + mask + integer, without branches and prefetches | 206-227 | yes |
+| C: all of n (used by the model) | 221-253 | yes |
+
+A is ruled out by the table above. The open question is B vs C, i.e. whether prefetches
+occupy the window: `--no-prefetch` (4.1) tells B from C. Which resource the counted
+instructions fill (the A-vs-rest question in hardware terms) is left to experiment 5.2.
 
 ## 2. Cases
 
@@ -113,15 +118,17 @@ commit fd34e33):
 | GRACE | Water | HN | gcc 12.2 | 213 | 86.0 | 39.2 | 58.1 | 137% | 67% |
 
 How firm the "window-bound" label is:
-- **GNR:** firm. The capacity is measured independently (flat 211-227 for all filler counts)
-  and predicts the four kernels at 98-112%.
+- **GNR:** the measurements fit one capacity (221-253 instructions in flight with all of n,
+  model 98-112%), but which resource it is remains open (section 1); the benchmark alone does
+  not explain the fit, since its reading (vector instructions only) gives 58-77%.
 - **Zen5c, GRACE:** a hypothesis. On Zen5c the model leaves a gap: for Argon FN both the
   port bound (16.0) and T_win (16.7) are 24% below the measured 21.9, so part of the time is
-  unexplained, and estimates that end at the port bound (4.2) may be optimistic there. The capacity depends on the filler mix, and the mix (f = 96)
-  was chosen with the kernels in view, so the agreement is partly circular. What is
+  unexplained, and estimates that end at the port bound (4.2) may be optimistic there.
+  The capacity depends on the filler mix, and the mix (f = 96) was chosen with the kernels
+  in view, so the agreement is partly circular. What is
   independent: the port bound is 57-75% of the measured time, memory and control flow are
   excluded (stub, below), and the measured time lies between the port bound and T_CP. The SMT
-  test (4.6) and the per-resource benchmark (5.6) are the checks.
+  test (4.6) and the per-resource benchmark (5.2) are the checks.
 
 Likely also window-bound (scalar, not Cluster Pair): GRACE Water Verlet Lists, auto-vectorized
 (FN gcc 12.2, HN clang 20.1.3): the per-neighbor chain converts to double precision for
@@ -164,8 +171,7 @@ the previous iteration, but it is at the head of every iteration.
 
 Estimates assume T = max(port bound, meas * T_CP' / T_CP): the measured window behavior scaled
 by the shortened chain. They are upper bounds: extra instructions (register copies, spills)
-are not counted, and the model itself carries the per-CPU error of section 1 (GNR -2 to +12%,
-Zen5c -24 to +4%, GRACE +5 to +37%).
+are not counted, and the model itself carries the per-CPU error of section 1.
 
 ### 4.1 Free experiments: existing switches
 
@@ -175,7 +181,7 @@ These need no code changes and should run first; each one measures one term.
 |---|---|---|
 | no `--accurate-recip` | x86: the Newton step after `vrcp14ps` (and `vrsqrt14ps` in Water), -7.5 cycles of T_CP, 2-4 instructions | about -10% on x86 window-bound kernels; no change on GRACE (exact division either way). Costs precision: 12-14-bit reciprocals; the accurate variant is what makes the forces comparable with GROMACS |
 | `CLUSTER_RSQ_CLAMP=false` (build) | `vmaxps`/`fmax`: -2 to -4 cycles of T_CP, 2 instructions | -3 to -6% |
-| `--no-prefetch` | `prefetchAhead`: index load for k+3, address, 4-7 prefetches per iteration (data are in L1, so the prefetches do not help) | all-n model: -4 to -7%. Vector-only reading (section 1): about 0 on GNR, since prefetches write no register and the index load and address are integer. **A measurable gain on GNR contradicts the vector-only reading**; this run decides which count applies |
+| `--no-prefetch` | `prefetchAhead`: index load for k+3, address, 4-7 prefetches per iteration (data are in L1, so the prefetches do not help) | count C (all of n, section 1): -4 to -7%; count B (prefetches excluded): about 0. **Tells B from C, i.e. whether prefetches occupy the window**: a measurable gain supports C; no gain is consistent with B (and with a load-buffer limit, if the removed index load of k+3 is negligible next to the 14-70 other memory references) |
 
 Note on the clamp: padding atoms sit at the same point, so padding-padding pairs give r = 0 in
 any cluster pair, not only on the diagonal. They are masked afterwards, so removing the clamp
@@ -229,7 +235,7 @@ is longer.
 
 - **Padding-validity masks** (`pair_rows.h:210-214`): per iteration and row, `id == -1`
   compares, `knot`, `kand` for i and j. They write mask registers; whether those share the
-  binding resource is unknown (add a k-register filler to experiment 5.6), so the gain on GNR
+  binding resource is unknown (add a k-register filler to experiment 5.2), so the gain on GNR
   is unknown. Placing padding atoms far away (as GROMACS does) lets
   the cutoff test exclude them, so the masks disappear. `valid_i` is loop-invariant and can at
   least be hoisted out of the j-loop.
@@ -279,17 +285,17 @@ where the window label is least firm.
    core cycles), single core pinned, best of three; cycles per j-cluster =
    cycles / calls / (i-clusters * j-clusters per i-cluster). Record the variant
    (`--accurate-recip`, `CLUSTER_RSQ_CLAMP`, prefetch) with every result.
-2. **Existing switches (4.1):** no `--accurate-recip` (x86), `CLUSTER_RSQ_CLAMP=false`,
-   `--no-prefetch`; one at a time, then combined. Compare each change with the change of
-   n * T_CP predicted from the new disassembly (`model.py` in the paper repo).
-3. **Software pipelining (4.2):** hand-modify the unmasked loop of `force_lj_2xnn` (AVX-512)
-   and `force_lj_2xn` (SVE), Argon HN on GNR first (expected -29%). Check T_CP' in OSACA and the
-   number of added reloads before measuring.
-4. **Chain and n (4.3, 4.4):** reassociated force, HN reduction order, padding atoms far away
-   instead of validity masks, hoisted `valid_i`.
-5. **Layout (4.5):** 4xN vs 2xNN on GNR and Zen5c, Argon and Water.
-6. **Window resources (before 2):** extend `insbench/window.py` with load fillers (vector and
+2. **Window resources:** extend `insbench/window.py` with load fillers (vector and
    scalar, independent), store fillers, and mask (k-register) fillers, to get N_r per resource
    and turn the bound into max over r of n_r * T_CP / N_r. This settles whether the GNR kernels'
    integer/load instructions count (section 1), and so which free switches should matter.
+3. **Existing switches (4.1):** no `--accurate-recip` (x86), `CLUSTER_RSQ_CLAMP=false`,
+   `--no-prefetch`; one at a time, then combined. Compare each change with the change of
+   n * T_CP predicted from the new disassembly (`model.py` in the paper repo).
+4. **Software pipelining (4.2):** hand-modify the unmasked loop of `force_lj_2xnn` (AVX-512)
+   and `force_lj_2xn` (SVE), Argon HN on GNR first (expected -29%). Check T_CP' in OSACA and the
+   number of added reloads before measuring.
+5. **Chain and n (4.3, 4.4):** reassociated force, HN reduction order, padding atoms far away
+   instead of validity masks, hoisted `valid_i`.
+6. **Layout (4.5):** 4xN vs 2xNN on GNR and Zen5c, Argon and Water.
 7. **SMT (4.6):** 1 vs 2 threads on one physical core, GNR and Zen5c.
