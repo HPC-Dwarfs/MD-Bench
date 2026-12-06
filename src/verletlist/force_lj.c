@@ -92,8 +92,7 @@ VL_ALWAYS_INLINE void neighborLoop(const int energy,
     MD_FLOAT* restrict fz_ptr,
     MD_FLOAT* fi,
     double* elj,
-    double* ec,
-    Stats* stats)
+    double* ec)
 {
     const MD_FLOAT* restrict x_ptr            = d->x;
     const MD_FLOAT* restrict y_ptr            = d->y;
@@ -193,30 +192,7 @@ VL_ALWAYS_INLINE void neighborLoop(const int energy,
         *elj += vlj;
         *ec += vc;
     }
-#ifdef COMPUTE_STATS
-    // Separate loop: a shared counter in the SIMD loop above loses increments
-    long long int within = 0;
-    for (int k = 0; k < numneighs; k++) {
-        const int j         = neighs(neighbors_ptr, i, k, nlocal, neighbor);
-        const MD_FLOAT delx = xtmp - atom_access_x(x_ptr, j);
-        const MD_FLOAT dely = ytmp - atom_access_y(y_ptr, j);
-        const MD_FLOAT delz = ztmp - atom_access_z(z_ptr, j);
-#if LJ_COMB_RULE == LJ_COMB_MATRIX
-        const MD_FLOAT cutforcesq =
-            atom->cutforcesq[type_i * atom->ntypes + atom->type[j]];
-#endif
-        within += (delx * delx + dely * dely + delz * delz < cutforcesq);
-    }
-    addStat(stats->atoms_within_cutoff, within);
-    addStat(stats->atoms_outside_cutoff, numneighs - within);
-    if (!reaction && numneighs % VECTOR_WIDTH > 0) {
-        addStat(stats->atoms_outside_cutoff, VECTOR_WIDTH - (numneighs % VECTOR_WIDTH));
-    }
-#endif
-    addStat(stats->total_force_neighs, numneighs);
-    addStat(stats->total_force_iters, (numneighs + VECTOR_WIDTH - 1) / VECTOR_WIDTH);
     (void)atom;
-    (void)stats;
     (void)sqrt_epsilon_ptr;
     (void)sigma3_ptr;
 }
@@ -261,8 +237,7 @@ double VARIANT_NAME(computeForceLJFullNeigh)(
                     NULL,
                     fi,
                     &elj,
-                    &ec,
-                    stats);
+                    &ec);
             } else {
                 neighborLoop(0,
                     KERNEL_EXCL,
@@ -278,8 +253,7 @@ double VARIANT_NAME(computeForceLJFullNeigh)(
                     NULL,
                     fi,
                     &elj,
-                    &ec,
-                    stats);
+                    &ec);
             }
             atom_fx(i) += fi[0];
             atom_fy(i) += fi[1];
@@ -359,8 +333,7 @@ double VARIANT_NAME(computeForceLJHalfNeigh)(
                     fz_ptr,
                     fi,
                     &elj,
-                    &ec,
-                    stats);
+                    &ec);
             } else {
                 neighborLoop(0,
                     KERNEL_EXCL,
@@ -376,8 +349,7 @@ double VARIANT_NAME(computeForceLJHalfNeigh)(
                     fz_ptr,
                     fi,
                     &elj,
-                    &ec,
-                    stats);
+                    &ec);
             }
             atom_access_x(fx_ptr, i) += fi[0];
             atom_access_y(fy_ptr, i) += fi[1];
