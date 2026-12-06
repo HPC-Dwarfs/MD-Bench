@@ -97,18 +97,24 @@ VARIANTS_force_lj_simd  = $(RULES_ACCURATE)
 endif
 
 VARIANT_OBJ = $(foreach f,$(TEMPLATE_FILES),$(foreach v,$(VARIANTS_$(f)),$(BUILD_DIR)/$(f).$(v).o))
+VARIANT_ASM = $(VARIANT_OBJ:.o=.s)
 OBJ        := $(filter-out $(TEMPLATE_FILES:%=$(BUILD_DIR)/%.o),$(OBJ)) $(VARIANT_OBJ)
+ASM        := $(filter-out $(TEMPLATE_FILES:%=$(BUILD_DIR)/%.s),$(ASM)) $(VARIANT_ASM)
 # Flags of a variant: $(call variant_flags,<file>.<variant>)
 variant_flags = $(foreach o,$(subst -, ,$(subst .,,$(suffix $(1)))),$(VARIANT_FLAGS_$(o)))
 
 # Extra flags of the toolchain for the SIMD force kernels (KERNEL_CFLAGS)
-$(filter $(addprefix $(BUILD_DIR)/,$(addsuffix .%,force_lj_4xn force_lj_2xnn force_lj_2xn)),$(VARIANT_OBJ)): CFLAGS += $(KERNEL_CFLAGS)
+$(filter $(addprefix $(BUILD_DIR)/,$(addsuffix .%,force_lj_4xn force_lj_2xnn force_lj_2xn)),$(VARIANT_OBJ) $(VARIANT_ASM)): CFLAGS += $(KERNEL_CFLAGS)
 
 .SECONDEXPANSION:
 $(VARIANT_OBJ): $(BUILD_DIR)/%.o: $$(basename $$*).c $(MAKE_DIR)/include_$(TOOLCHAIN).mk $$(CONFIG_STAMP)
 	$(info ===>  COMPILE  $@)
 	$(Q)$(CC) -c $(CPPFLAGS) $(CFLAGS) $(call variant_flags,$*) $< -o $@
 	$(Q)$(CC) $(CPPFLAGS) $(CFLAGS) $(call variant_flags,$*) -MT $@ -MM $< > $(@:.o=.d)
+
+$(VARIANT_ASM): $(BUILD_DIR)/%.s: $$(basename $$*).c $$(CONFIG_STAMP)
+	$(info ===>  GENERATE ASM  $@)
+	$(Q)$(CC) -S $(ASFLAGS) $(CPPFLAGS) $(CFLAGS) $(call variant_flags,$*) $< -o $@
 
 # Rebuild everything when the compiler or any flag changes (options outside the binary tag)
 CONFIG_STAMP  = $(BUILD_DIR)/config.stamp
