@@ -250,9 +250,6 @@ double RULE_VARIANT_NAME(
             atom_access_x(fx_ptr, i) = fix;
             atom_access_y(fy_ptr, i) = fiy;
             atom_access_z(fz_ptr, i) = fiz;
-            addStat(stats->total_force_neighs, numneighs);
-            addStat(stats->total_force_iters,
-                (numneighs + VECTOR_WIDTH - 1) / VECTOR_WIDTH);
         }
 
         LIKWID_MARKER_STOP("force");

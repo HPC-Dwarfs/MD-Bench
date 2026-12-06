@@ -5,6 +5,7 @@
  * license that can be found in the LICENSE file.
  */
 #include <atom.h>
+#include <neighbor.h>
 #include <parameter.h>
 
 #ifndef __STATS_H_
@@ -17,16 +18,7 @@ typedef struct {
 } Stats;
 
 void initStats(Stats* s);
+void computeStats(Parameter* param, Atom* atom, Neighbor* neighbor, Stats* stats);
 void displayStatistics(Atom* atom, Parameter* param, Stats* stats, double* timer);
-
-#ifdef COMPUTE_STATS
-#define addStat(stat, value) stat += value;
-#define beginStatTimer()     double Si = getTimeStamp();
-#define endStatTimer(stat)   stat += getTimeStamp() - Si;
-#else
-#define addStat(stat, value)
-#define beginStatTimer()
-#define endStatTimer(stat)
-#endif
 
 #endif

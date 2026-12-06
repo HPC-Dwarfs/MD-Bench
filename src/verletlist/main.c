@@ -441,6 +441,9 @@ int main(int argc, char** argv)
     barrierComm();
     timer[TOTAL]             = getTimeStamp();
     timer[FORCE]             = computeForce(&param, &atom, &neighbor, &stats);
+#ifdef COMPUTE_STATS
+    computeStats(&param, &atom, &neighbor, &stats);
+#endif
     timer[NEIGH]             = 0.0;
     timer[FORWARD]           = 0.0;
     timer[UPDATE]            = 0.0;
@@ -534,6 +537,9 @@ int main(int argc, char** argv)
 #endif
 
         timer[FORCE] += computeForce(&param, &atom, &neighbor, &stats);
+#ifdef COMPUTE_STATS
+        computeStats(&param, &atom, &neighbor, &stats);
+#endif
         timer[REVERSE] += reverse(&comm, &atom, &param);
         {
             double integrateStart = getTimeStamp();

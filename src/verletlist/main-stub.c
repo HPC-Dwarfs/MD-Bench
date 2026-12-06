@@ -295,6 +295,9 @@ int main(int argc, const char* argv[])
 #endif
 
         T_accum += computeForce(&param, atom, &neighbor, &stats);
+#ifdef COMPUTE_STATS
+        computeStats(&param, atom, &neighbor, &stats);
+#endif
     }
 
 #ifdef CUDA_TARGET
