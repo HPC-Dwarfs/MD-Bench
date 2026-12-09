@@ -65,35 +65,7 @@ static inline IRows load2xnnIRows(const Atom* atom, const int ci, const PairCons
     return ir;
 }
 
-/* The j-cluster is duplicated into both halves of the register */
-static inline JData load2xnnJData(const Atom* atom, const int cj)
-{
-    JData jd;
-    MD_FLOAT* cj_x = &atom->cl_x[CJ_VECTOR3_BASE_INDEX(cj)];
-    const int sca  = CJ_SCALAR_BASE_INDEX(cj);
-
-    jd.x = simd_real_load_h_duplicate(&cj_x[CL_X_INDEX_3D(0)]);
-    jd.y = simd_real_load_h_duplicate(&cj_x[CL_Y_INDEX_3D(0)]);
-    jd.z = simd_real_load_h_duplicate(&cj_x[CL_Z_INDEX_3D(0)]);
-#if COULOMB_RULE != COULOMB_NONE
-    jd.q = simd_real_load_h_duplicate(&atom->cl_q[sca]);
-#endif
-#if LJ_COMB_RULE == LJ_COMB_GEOM
-    jd.a6  = simd_real_load_h_duplicate(&atom->cl_sqrt6c6[sca]);
-    jd.b12 = simd_real_load_h_duplicate(&atom->cl_sqrt12c12[sca]);
-#elif LJ_COMB_RULE == LJ_COMB_MATRIX
-    jd.type = simd_i32_load_h_duplicate(&atom->cl_t[sca]);
-#endif
-#if KERNEL_EXCL
-    jd.mol = simd_i32_load_h_duplicate(&atom->cl_mol[sca]);
-#endif
-    jd.id = simd_i32_load_h_duplicate(&atom->cl_id[sca]);
-
-    (void)sca;
-    return jd;
-}
-
-// Coordinates of the j-cluster only
+// Coordinates of the j-cluster, duplicated into both halves of the register
 static inline void load2xnnJCoords(JData* jd, const Atom* atom, const int cj)
 {
     MD_FLOAT* cj_x = &atom->cl_x[CJ_VECTOR3_BASE_INDEX(cj)];
@@ -120,56 +92,6 @@ static inline void load2xnnJRest(JData* jd, const Atom* atom, const int cj)
 #endif
     jd->id = simd_i32_load_h_duplicate(&atom->cl_id[sca]);
     (void)sca;
-}
-
-// Software pipeline of the unmasked j-loop: the index is loaded two entries ahead and the
-// coordinates one entry ahead, so the pair math of an entry does not wait for its loads
-typedef struct {
-    int cj, cj_next; // entries k and k + 1
-    JData jd;        // coordinates of entry k
-} JPipe;
-
-// Index of entry k, the last entry stands in for those past the end of the list
-MD_ALWAYS_INLINE int jPipeIndex(
-    const Neighbor* neighbor, const int ci, const int nbM, const int k, const int ke)
-{
-    return neighs(neighbor->neighbors, ci, (k < ke ? k : ke - 1), nbM, neighbor);
-}
-
-MD_ALWAYS_INLINE void jPipeStart(JPipe* jp,
-    const Atom* atom,
-    const Neighbor* neighbor,
-    const int ci,
-    const int nbM,
-    const int kb,
-    const int ke)
-{
-    jp->cj      = 0;
-    jp->cj_next = 0;
-    if (kb < ke) {
-        jp->cj      = jPipeIndex(neighbor, ci, nbM, kb, ke);
-        jp->cj_next = jPipeIndex(neighbor, ci, nbM, kb + 1, ke);
-        load2xnnJCoords(&jp->jd, atom, jp->cj);
-    }
-}
-
-// j-data and index (*cj) of entry k; starts the loads of entries k + 1 and k + 2
-MD_ALWAYS_INLINE JData jPipeAdvance(JPipe* jp,
-    int* cj,
-    const Atom* atom,
-    const Neighbor* neighbor,
-    const int ci,
-    const int nbM,
-    const int k,
-    const int ke)
-{
-    JData jd = jp->jd;
-    *cj      = jp->cj;
-    load2xnnJRest(&jd, atom, *cj);
-    jp->cj      = jp->cj_next;
-    jp->cj_next = jPipeIndex(neighbor, ci, nbM, k + 2, ke);
-    load2xnnJCoords(&jp->jd, atom, jp->cj);
-    return jd;
 }
 
 /* Rows of one entry of the diagonal mask table (the entries are selected by which
@@ -215,125 +137,242 @@ static inline void incrementIForces(
     simd_real_h_dual_incr_reduced_sum(&ci_f[CL_Z_INDEX_3D(0)], fz->v[0], fz->v[1]);
 }
 
-// One i-cluster of the half list: nrlj LJ rows, energy flag; constants at the call sites
-MD_ALWAYS_INLINE void iClusterHalf2xnn(Parameter* param,
+// j-loop in 4 stages: [1] index, [2] coords, [3] math, [4] tail; jStep() pipelines them
+
+#define NROWS (CLUSTER_M / 2)
+
+// Constants of the j-loop of one i-cluster
+typedef struct {
+    const Atom* atom;
+    const Neighbor* neighbor;
+    const PairConstants* pc;
+    MD_FLOAT* f;                    // i-forces and (half list) j-forces
+    MD_FLOAT* jf_dummy;             // reaction force of ghost j-clusters, never read
+    const unsigned int* diag_table; // diagonal masks of the masked entries
+    int ci, nbM, nlocal_cj, method;
+    int n;      // positions: inner masked entries first, then inner unmasked ones
+    int nm;     // inner masked entries, positions [0, nm)
+    int masked; // list index of the first unmasked entry
+} JLoop;
+
+// Accumulators and pipeline registers of the j-loop
+typedef struct {
+    Rows fx, fy, fz;
+    RowEnergies e, e_half; // e_half: ghost j-clusters, the pair is also computed there
+    int cj, cj_next;       // [1] of positions p and p+1
+    JData jd;              // [2] of position p
+    PairForces prev;       // [3] of position p-1, waiting for its [4]
+    MD_FLOAT* prev_jf;     // where the reaction force of p-1 goes
+    int prev_jlocal;       // p-1 is a local j-cluster
+} JState;
+
+// j-cluster of local process: gets a reaction force and counts fully in the energies
+MD_ALWAYS_INLINE int jLocal(const JLoop* l, const int cj, const int half)
+{
+    return !half || cj < l->nlocal_cj || l->method;
+}
+
+MD_ALWAYS_INLINE MD_FLOAT* jForces(const JLoop* l, const int cj, const int half)
+{
+    return jLocal(l, cj, half) ? &l->f[CJ_VECTOR3_BASE_INDEX(cj)] : l->jf_dummy;
+}
+
+// [1] index: j-cluster at position p, past the end the last one stands in
+MD_ALWAYS_INLINE int stageIndex(const JLoop* l, const int p)
+{
+    const int q = p < l->n ? p : l->n - 1;
+    const int k = q < l->nm ? q : q - l->nm + l->masked;
+    return neighs(l->neighbor->neighbors, l->ci, k, l->nbM, l->neighbor);
+}
+
+// [2] coords: coordinates of j-cluster cj
+MD_ALWAYS_INLINE void stageCoords(const JLoop* l, JData* jd, const int cj)
+{
+    load2xnnJCoords(jd, l->atom, cj);
+}
+
+// [3] math: rest of the j-data, pair math up to force / r (masked: diagonal, exclusions)
+MD_ALWAYS_INLINE PairForces stageMath(const JLoop* l,
+    const IRows* ir,
+    JData jd,
+    const int cj,
+    const int masked,
+    const int nrlj,
+    const int energy)
+{
+    load2xnnJRest(&jd, l->atom, cj);
+    if (masked) {
+        const RowMasks diag = load2xnnDiagMasks(l->diag_table, l->ci, cj);
+        return pairForcesUnscaled(
+            NROWS, nrlj, energy, ir, &jd, &diag, KERNEL_EXCL, l->pc, l->atom);
+    }
+    return pairForcesUnscaled(NROWS, nrlj, energy, ir, &jd, NULL, 0, l->pc, l->atom);
+}
+
+// [4] tail: distances * force / r into the i-forces, j-forces (half list) and energies
+MD_ALWAYS_INLINE void stageTail(JState* s,
+    PairForces* pf,
+    MD_FLOAT* jf,
+    const int jlocal,
+    const int half,
+    const int energy)
+{
+    scalePairForces(NROWS, pf);
+    accumulateForces(NROWS, &s->fx, &s->fy, &s->fz, pf);
+    if (half) decrementJForces(jf, pf);
+    if (energy) accumulateEnergies(NROWS, jlocal ? &s->e : &s->e_half, pf);
+}
+
+// Fills the pipeline: [1] of positions 0 and 1, [2] of position 0, an empty [4]
+MD_ALWAYS_INLINE void pipelineFill(const JLoop* l, JState* s)
+{
+#ifndef NO_CLUSTER_PIPELINE
+    s->prev.tx = s->prev.ty = s->prev.tz = s->prev.fs = rowsZero();
+    s->prev.vc = s->prev.vlj = rowsZero();
+    s->prev_jf               = l->jf_dummy;
+    s->prev_jlocal           = 1;
+    s->cj = s->cj_next = 0;
+    if (l->n > 0) {
+        s->cj      = stageIndex(l, 0);
+        s->cj_next = stageIndex(l, 1);
+        stageCoords(l, &s->jd, s->cj);
+    }
+#else
+    (void)l;
+    (void)s;
+#endif
+}
+
+// One position p of the j-loop
+MD_ALWAYS_INLINE void jStep(const JLoop* l,
+    JState* s,
+    const IRows* ir,
+    const int p,
+    const int masked,
+    const int half,
+    const int nrlj,
+    const int energy)
+{
+    prefetchAhead(l->atom, l->neighbor, l->ci, l->nbM, p, l->n, l->masked, l->nm,
+        half ? l->f : NULL);
+#ifndef NO_CLUSTER_PIPELINE
+    // Pipeline: [1] of p+2, [2] of p+1, [3] of p, [4] of p-1
+    const int cj   = s->cj; // position p leaves the pipeline registers
+    const JData jd = s->jd;
+    s->cj          = s->cj_next;
+    // [1] and [2] ahead: the address chain leaves the step, [3] finds x, y, z loaded
+    s->cj_next = stageIndex(l, p + 2);                                    // [1] p+2
+    stageCoords(l, &s->jd, s->cj);                                        // [2] p+1
+    const PairForces pf = stageMath(l, ir, jd, cj, masked, nrlj, energy); // [3] p
+    // [4] one step late: dispatched when its inputs are nearly ready, it waits less
+    stageTail(s, &s->prev, s->prev_jf, s->prev_jlocal, half, energy); // [4] p-1
+    s->prev        = pf;
+    s->prev_jf     = jForces(l, cj, half);
+    s->prev_jlocal = jLocal(l, cj, half);
+#else
+    // No pipeline: the four stages of position p, one after the other
+    const int cj = stageIndex(l, p); // [1]
+    JData jd;
+    stageCoords(l, &jd, cj);                                        // [2]
+    PairForces pf = stageMath(l, ir, jd, cj, masked, nrlj, energy); // [3]
+    stageTail(s, &pf, jForces(l, cj, half), jLocal(l, cj, half), half, energy); // [4]
+#endif
+}
+
+// Drains the pipeline: [4] of the last position
+MD_ALWAYS_INLINE void pipelineDrain(JState* s, const int half, const int energy)
+{
+#ifndef NO_CLUSTER_PIPELINE
+    stageTail(s, &s->prev, s->prev_jf, s->prev_jlocal, half, energy);
+#else
+    (void)s;
+    (void)half;
+    (void)energy;
+#endif
+}
+
+// One i-cluster of the half (half = 1) or full list; half, nrlj, energy are constants
+MD_ALWAYS_INLINE void iCluster2xnn(Parameter* param,
     Atom* atom,
     Neighbor* neighbor,
     Stats* stats,
     const PairConstants* pc,
     MD_FLOAT* f,
     const int ci,
+    const int half,
     const int nrlj,
     const int energy,
     double* ec,
     double* elj)
 {
-    const int nbM                    = atom->Nclusters_local;
-    const int nlocal_clusters        = CJ0_FROM_CI(atom->Nclusters_local);
-    const int numneighs              = neighbor->numneigh_inner[ci];
-    const int numneighs_masked       = neighbor->numneigh_masked[ci];
-    const int numneighs_inner_masked = neighbor->numneigh_inner_masked[ci];
-    const int unmasked_inner_end     = numneighs_masked +
-                                   (numneighs - numneighs_inner_masked);
-    MD_FLOAT* ci_f = &f[CI_VECTOR3_BASE_INDEX(ci)];
+    MD_FLOAT jf_dummy[3 * CLUSTER_N] __attribute__((aligned(64))) = { 0.0 };
+    const JLoop l = { .atom = atom,
+        .neighbor          = neighbor,
+        .pc                = pc,
+        .f                 = f,
+        .jf_dummy          = jf_dummy,
+        .diag_table        = half ? atom->masks_2xnn_hn : atom->masks_2xnn_fn,
+        .ci                = ci,
+        .nbM               = atom->Nclusters_local,
+        .nlocal_cj         = CJ0_FROM_CI(atom->Nclusters_local),
+        .method            = param->method,
+        .n                 = neighbor->numneigh_inner[ci],
+        .nm                = neighbor->numneigh_inner_masked[ci],
+        .masked            = neighbor->numneigh_masked[ci] };
 
     const IRows ir = load2xnnIRows(atom, ci, pc);
-    Rows fx        = rowsZero();
-    Rows fy        = rowsZero();
-    Rows fz        = rowsZero();
-    // e_half: pairs also computed on the process of the ghost j-cluster, they count half
-    RowEnergies e      = rowEnergiesZero();
-    RowEnergies e_half = rowEnergiesZero();
+    JState s;
+    s.fx = s.fy = s.fz = rowsZero();
+    s.e = s.e_half = rowEnergiesZero();
 
-    for (int k = 0; k < numneighs_inner_masked; k++) {
-        prefetchAhead(atom,
-            neighbor,
-            ci,
-            nbM,
-            k,
-            numneighs,
-            numneighs_masked,
-            numneighs_inner_masked,
-            f);
-        const int cj        = neighs(neighbor->neighbors, ci, k, nbM, neighbor);
-        const JData jd      = load2xnnJData(atom, cj);
-        const RowMasks diag = load2xnnDiagMasks(atom->masks_2xnn_hn, ci, cj);
-        const PairForces p  = pairForces((CLUSTER_M / 2),
-            nrlj,
-            energy,
-            &ir,
-            &jd,
-            &diag,
-            KERNEL_EXCL,
-            pc,
-            atom);
-
-        accumulateForces((CLUSTER_M / 2), &fx, &fy, &fz, &p);
-        if (cj < nlocal_clusters || param->method) {
-            decrementJForces(&f[CJ_VECTOR3_BASE_INDEX(cj)], &p);
-            if (energy) accumulateEnergies((CLUSTER_M / 2), &e, &p);
-        } else if (energy) {
-            accumulateEnergies((CLUSTER_M / 2), &e_half, &p);
-        }
+    // One pipeline across both loops: masked entries (self, exclusions) first, no refill
+    pipelineFill(&l, &s);
+    for (int p = 0; p < l.nm; p++) {
+        jStep(&l, &s, &ir, p, 1, half, nrlj, energy);
     }
-
-    // Unmasked loop: pipelined loads (JPipe), and the tail of each entry (forces times
-    // distances, i-force sums, j-force update) after the pair math of the next entry, so
-    // these instructions do not wait in the scheduler for the whole chain of their entry
-    PairForces prev;
-    prev.tx = rowsZero();
-    prev.ty = rowsZero();
-    prev.tz = rowsZero();
-    prev.fs = rowsZero();
-    MD_FLOAT jf_dummy[3 * CLUSTER_N] __attribute__((aligned(64))) = { 0.0 };
-    MD_FLOAT* prev_jf = jf_dummy; // ghost j-clusters get no reaction force
-    JPipe jp;
-    jPipeStart(&jp, atom, neighbor, ci, nbM, numneighs_masked, unmasked_inner_end);
-    for (int k = numneighs_masked; k < unmasked_inner_end; k++) {
-        prefetchAhead(atom,
-            neighbor,
-            ci,
-            nbM,
-            k - numneighs_masked + numneighs_inner_masked,
-            numneighs,
-            numneighs_masked,
-            numneighs_inner_masked,
-            f);
-        int cj;
-        const JData jd = jPipeAdvance(
-            &jp, &cj, atom, neighbor, ci, nbM, k, unmasked_inner_end);
-        const PairForces p = pairForcesUnscaled(
-            (CLUSTER_M / 2), nrlj, energy, &ir, &jd, NULL, 0, pc, atom);
-
-        scalePairForces((CLUSTER_M / 2), &prev);
-        accumulateForces((CLUSTER_M / 2), &fx, &fy, &fz, &prev);
-        decrementJForces(prev_jf, &prev);
-
-        const int jlocal = cj < nlocal_clusters || param->method;
-        if (energy) {
-            if (jlocal) {
-                accumulateEnergies((CLUSTER_M / 2), &e, &p);
-            } else {
-                accumulateEnergies((CLUSTER_M / 2), &e_half, &p);
-            }
-        }
-        prev    = p;
-        prev_jf = jlocal ? &f[CJ_VECTOR3_BASE_INDEX(cj)] : jf_dummy;
+    for (int p = l.nm; p < l.n; p++) {
+        jStep(&l, &s, &ir, p, 0, half, nrlj, energy);
     }
-    scalePairForces((CLUSTER_M / 2), &prev);
-    accumulateForces((CLUSTER_M / 2), &fx, &fy, &fz, &prev);
-    decrementJForces(prev_jf, &prev);
+    pipelineDrain(&s, half, energy);
 
-    incrementIForces(ci_f, &fx, &fy, &fz);
+    incrementIForces(&f[CI_VECTOR3_BASE_INDEX(ci)], &s.fx, &s.fy, &s.fz);
     if (energy) {
-        reduceEnergies((CLUSTER_M / 2), &e, 1.0, ec, elj);
-        reduceEnergies((CLUSTER_M / 2), &e_half, 0.5, ec, elj);
+        // A full list has every pair twice
+        reduceEnergies(NROWS, &s.e, half ? 1.0 : 0.5, ec, elj);
+        if (half) reduceEnergies(NROWS, &s.e_half, 0.5, ec, elj);
     }
 
     addStat(stats->calculated_forces, 1);
-    addStat(stats->num_neighs, numneighs);
+    addStat(stats->num_neighs, l.n);
     addStat(stats->force_iters,
-        (long long int)((double)numneighs * CLUSTER_M / CLUSTER_N));
+        half ? (long long int)((double)l.n * CLUSTER_M / CLUSTER_N) : (long long int)l.n);
+}
+
+// Picks the copy of iCluster2xnn() for the energy flag and the half-LJ rows of ci
+MD_ALWAYS_INLINE void iClusterAny2xnn(Parameter* param,
+    Atom* atom,
+    Neighbor* neighbor,
+    Stats* stats,
+    const PairConstants* pc,
+    MD_FLOAT* f,
+    const int ci,
+    const int half,
+    double* ec,
+    double* elj)
+{
+    const int energy  = param->compute_energy;
+    const int half_lj = param->half_lj && atom->iclusters[ci].half_lj;
+    if (!energy && !half_lj) {
+        iCluster2xnn(param, atom, neighbor, stats, pc, f, ci, half, NROWS, 0, ec, elj);
+    } else if (!energy) {
+        iCluster2xnn(
+            param, atom, neighbor, stats, pc, f, ci, half, NROWS / 2, 0, ec, elj);
+    } else if (!half_lj) {
+        iCluster2xnn(param, atom, neighbor, stats, pc, f, ci, half, NROWS, 1, ec, elj);
+    } else {
+        iCluster2xnn(
+            param, atom, neighbor, stats, pc, f, ci, half, NROWS / 2, 1, ec, elj);
+    }
 }
 
 double VARIANT_NAME(computeForceLJ2xnnHalfNeigh)(
@@ -341,7 +380,6 @@ double VARIANT_NAME(computeForceLJ2xnnHalfNeigh)(
 {
     DEBUG_MESSAGE("computeForceLJ_2xnn begin\n");
     const PairConstants pc = pairConstants(param);
-    const int energy       = param->compute_energy;
     double ec = 0.0, elj = 0.0;
 #if LJ_COMB_RULE == LJ_COMB_MATRIX
     setupTypePairC6C12(atom);
@@ -359,66 +397,13 @@ double VARIANT_NAME(computeForceLJ2xnnHalfNeigh)(
 
 #pragma omp for schedule(runtime) reduction(+ : ec, elj)
         for (int ci = 0; ci < atom->Nclusters_local; ci++) {
-            const int half_lj = param->half_lj && atom->iclusters[ci].half_lj;
-            if (!energy) {
-                if (!half_lj) {
-                    iClusterHalf2xnn(param,
-                        atom,
-                        neighbor,
-                        stats,
-                        &pc,
-                        f,
-                        ci,
-                        (CLUSTER_M / 2),
-                        0,
-                        &ec,
-                        &elj);
-                } else {
-                    iClusterHalf2xnn(param,
-                        atom,
-                        neighbor,
-                        stats,
-                        &pc,
-                        f,
-                        ci,
-                        (CLUSTER_M / 2) / 2,
-                        0,
-                        &ec,
-                        &elj);
-                }
-            } else {
-                if (!half_lj) {
-                    iClusterHalf2xnn(param,
-                        atom,
-                        neighbor,
-                        stats,
-                        &pc,
-                        f,
-                        ci,
-                        (CLUSTER_M / 2),
-                        1,
-                        &ec,
-                        &elj);
-                } else {
-                    iClusterHalf2xnn(param,
-                        atom,
-                        neighbor,
-                        stats,
-                        &pc,
-                        f,
-                        ci,
-                        (CLUSTER_M / 2) / 2,
-                        1,
-                        &ec,
-                        &elj);
-                }
-            }
+            iClusterAny2xnn(param, atom, neighbor, stats, &pc, f, ci, 1, &ec, &elj);
         }
         threadForcesReduce(atom, nf);
         LIKWID_MARKER_STOP("force");
     }
 
-    if (energy) {
+    if (param->compute_energy) {
         storeEnergies(param,
             elj,
             ec,
@@ -435,107 +420,11 @@ double VARIANT_NAME(computeForceLJ2xnnHalfNeigh)(
     return E - S;
 }
 
-/* One i-cluster of the full-list kernel, see iClusterHalf2xnn() */
-MD_ALWAYS_INLINE void iClusterFull2xnn(Atom* atom,
-    Neighbor* neighbor,
-    Stats* stats,
-    const PairConstants* pc,
-    const int ci,
-    const int nrlj,
-    const int energy,
-    double* ec,
-    double* elj)
-{
-    const int nbM                    = atom->Nclusters_local;
-    const int numneighs              = neighbor->numneigh_inner[ci];
-    const int numneighs_masked       = neighbor->numneigh_masked[ci];
-    const int numneighs_inner_masked = neighbor->numneigh_inner_masked[ci];
-    const int unmasked_inner_end     = numneighs_masked +
-                                   (numneighs - numneighs_inner_masked);
-    MD_FLOAT* ci_f = &atom->cl_f[CI_VECTOR3_BASE_INDEX(ci)];
-
-    const IRows ir = load2xnnIRows(atom, ci, pc);
-    Rows fx        = rowsZero();
-    Rows fy        = rowsZero();
-    Rows fz        = rowsZero();
-    RowEnergies e  = rowEnergiesZero();
-
-    for (int k = 0; k < numneighs_inner_masked; k++) {
-        prefetchAhead(atom,
-            neighbor,
-            ci,
-            nbM,
-            k,
-            numneighs,
-            numneighs_masked,
-            numneighs_inner_masked,
-            NULL);
-        const int cj        = neighs(neighbor->neighbors, ci, k, nbM, neighbor);
-        const JData jd      = load2xnnJData(atom, cj);
-        const RowMasks diag = load2xnnDiagMasks(atom->masks_2xnn_fn, ci, cj);
-        const PairForces p  = pairForces((CLUSTER_M / 2),
-            nrlj,
-            energy,
-            &ir,
-            &jd,
-            &diag,
-            KERNEL_EXCL,
-            pc,
-            atom);
-
-        accumulateForces((CLUSTER_M / 2), &fx, &fy, &fz, &p);
-        if (energy) accumulateEnergies((CLUSTER_M / 2), &e, &p);
-    }
-
-    // Unmasked loop: pipelined loads (JPipe), and the tail of each entry (forces times
-    // distances, i-force sums) after the pair math of the next entry
-    PairForces prev;
-    prev.tx = rowsZero();
-    prev.ty = rowsZero();
-    prev.tz = rowsZero();
-    prev.fs = rowsZero();
-    JPipe jp;
-    jPipeStart(&jp, atom, neighbor, ci, nbM, numneighs_masked, unmasked_inner_end);
-    for (int k = numneighs_masked; k < unmasked_inner_end; k++) {
-        prefetchAhead(atom,
-            neighbor,
-            ci,
-            nbM,
-            k - numneighs_masked + numneighs_inner_masked,
-            numneighs,
-            numneighs_masked,
-            numneighs_inner_masked,
-            NULL);
-        int cj;
-        const JData jd = jPipeAdvance(
-            &jp, &cj, atom, neighbor, ci, nbM, k, unmasked_inner_end);
-        const PairForces p = pairForcesUnscaled(
-            (CLUSTER_M / 2), nrlj, energy, &ir, &jd, NULL, 0, pc, atom);
-        (void)cj;
-
-        scalePairForces((CLUSTER_M / 2), &prev);
-        accumulateForces((CLUSTER_M / 2), &fx, &fy, &fz, &prev);
-        if (energy) accumulateEnergies((CLUSTER_M / 2), &e, &p);
-        prev = p;
-    }
-    scalePairForces((CLUSTER_M / 2), &prev);
-    accumulateForces((CLUSTER_M / 2), &fx, &fy, &fz, &prev);
-
-    incrementIForces(ci_f, &fx, &fy, &fz);
-    // A full list has every pair twice
-    if (energy) reduceEnergies((CLUSTER_M / 2), &e, 0.5, ec, elj);
-
-    addStat(stats->calculated_forces, 1);
-    addStat(stats->num_neighs, numneighs);
-    addStat(stats->force_iters, (long long int)((double)numneighs));
-}
-
 double VARIANT_NAME(computeForceLJ2xnnFullNeigh)(
     Parameter* param, Atom* atom, Neighbor* neighbor, Stats* stats)
 {
     DEBUG_MESSAGE("computeForceLJ_2xnn begin\n");
     const PairConstants pc = pairConstants(param);
-    const int energy       = param->compute_energy;
     double ec = 0.0, elj = 0.0;
 #if LJ_COMB_RULE == LJ_COMB_MATRIX
     setupTypePairC6C12(atom);
@@ -551,58 +440,13 @@ double VARIANT_NAME(computeForceLJ2xnnFullNeigh)(
 
 #pragma omp for schedule(runtime) reduction(+ : ec, elj)
         for (int ci = 0; ci < atom->Nclusters_local; ci++) {
-            const int half_lj = param->half_lj && atom->iclusters[ci].half_lj;
-            if (!energy) {
-                if (!half_lj) {
-                    iClusterFull2xnn(atom,
-                        neighbor,
-                        stats,
-                        &pc,
-                        ci,
-                        (CLUSTER_M / 2),
-                        0,
-                        &ec,
-                        &elj);
-                } else {
-                    iClusterFull2xnn(atom,
-                        neighbor,
-                        stats,
-                        &pc,
-                        ci,
-                        (CLUSTER_M / 2) / 2,
-                        0,
-                        &ec,
-                        &elj);
-                }
-            } else {
-                if (!half_lj) {
-                    iClusterFull2xnn(atom,
-                        neighbor,
-                        stats,
-                        &pc,
-                        ci,
-                        (CLUSTER_M / 2),
-                        1,
-                        &ec,
-                        &elj);
-                } else {
-                    iClusterFull2xnn(atom,
-                        neighbor,
-                        stats,
-                        &pc,
-                        ci,
-                        (CLUSTER_M / 2) / 2,
-                        1,
-                        &ec,
-                        &elj);
-                }
-            }
+            iClusterAny2xnn(
+                param, atom, neighbor, stats, &pc, atom->cl_f, ci, 0, &ec, &elj);
         }
-
         LIKWID_MARKER_STOP("force");
     }
 
-    if (energy) {
+    if (param->compute_energy) {
         storeEnergies(param,
             elj,
             ec,

@@ -58,6 +58,9 @@ XTC_OUTPUT ?= false
 # the clamp only matters for real atoms closer than sqrt(MIN_DISTANCE_SQ).
 CLUSTER_RSQ_CLAMP ?= true
 
+# Software pipeline of the j-loop of the SIMD 2xNN cluster-pair kernel (see jStep())
+CLUSTER_PIPELINE ?= true
+
 #Feature options
 OPTIONS =  -DALIGNMENT=64
 #OPTIONS +=  More options
