@@ -9,6 +9,17 @@
 #ifndef __KERNEL_STATS_H_
 #define __KERNEL_STATS_H_
 
+#define REUSE_DBINS 24 // i-distance bins: 1, 2, 3-4, 5-8, ... (last: farther)
+
+// Overlap of the neighbor lists of consecutive i, sampled once per neighbor list build
+typedef struct {
+    long long samples;           // list builds sampled
+    long long rows;              // i rows (atoms or i-clusters)
+    long long refs;              // j entries
+    long long first;             // j entries in no earlier list
+    long long dist[REUSE_DBINS]; // the others by i distance to the last list with that j
+} ReuseStats;
+
 // Kernel statistics (COMPUTE_STATS), filled by computeStats() outside of the kernels
 typedef struct {
     long long calls;         // force calls the statistics were collected for
@@ -27,6 +38,7 @@ typedef struct {
     int width;               // lanes per iteration
     int passes;              // passes of the kernel over the lists (EAM: 2)
     char model[192];         // how the kernel's work is counted
+    ReuseStats reuse;        // neighbor list overlap across consecutive i
 } Stats;
 
 // The instruction set the build targets, what auto-vectorized code is assumed to use
@@ -52,6 +64,7 @@ typedef struct {
 #define STATS_LANES(n) ((n) == 1 ? "lane" : "lanes")
 
 void initStats(Stats* s);
+void computeReuse(ReuseStats* r, int nrows, const long long* rowptr, const int* items);
 void displayStatistics(Parameter* param, Stats* stats, double* timer);
 
 #endif

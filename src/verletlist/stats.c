@@ -15,8 +15,34 @@
 #include <stats.h>
 #include <timing.h>
 
+// The j list of each atom in visit order, for the neighbor overlap of consecutive atoms
+static void sampleReuse(const Atom* atom,
+    const Neighbor* neighbor,
+    const int* numneigh,
+    Stats* stats)
+{
+    const int nlocal     = atom->Nlocal;
+    long long* rowptr    = (long long*)malloc((nlocal + 1) * sizeof(long long));
+    rowptr[0]            = 0;
+    for (int i = 0; i < nlocal; i++) {
+        rowptr[i + 1] = rowptr[i] + numneigh[i];
+    }
+    int* items = (int*)malloc((rowptr[nlocal] > 0 ? rowptr[nlocal] : 1) * sizeof(int));
+#pragma omp parallel for schedule(static)
+    for (int i = 0; i < nlocal; i++) {
+        for (int k = 0; k < numneigh[i]; k++) {
+            items[rowptr[i] + k] = neighs(neighbor->neighbors, i, k, nlocal, neighbor);
+        }
+    }
+
+    computeReuse(&stats->reuse, nlocal, rowptr, items);
+    free(rowptr);
+    free(items);
+}
+
 // Replays one force call: G atoms x T lanes per iteration (CPU: 1 x SIMD width)
-void computeStats(Parameter* param, Atom* atom, Neighbor* neighbor, Stats* stats)
+void computeStats(
+    Parameter* param, Atom* atom, Neighbor* neighbor, Stats* stats, int rebuilt)
 {
     const double S   = getTimeStamp();
     const int nlocal = atom->Nlocal;
@@ -163,6 +189,9 @@ void computeStats(Parameter* param, Atom* atom, Neighbor* neighbor, Stats* stats
         const double bytes_i = sizeof(MD_FLOAT) * 6 + sizeof(int) + tsize;
         const double bytes_j = sizeof(MD_FLOAT) * 3 + sizeof(int) + tsize;
         stats->bytes += passes * ((double)nlocal * bytes_i + (double)entries * bytes_j);
+        if (rebuilt) {
+            sampleReuse(atom, neighbor, numneigh, stats);
+        }
     }
 
 #ifdef CUDA_TARGET

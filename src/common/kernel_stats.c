@@ -5,6 +5,7 @@
  * license that can be found in the LICENSE file.
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <kernel_stats.h>
@@ -27,6 +28,65 @@ static double pct(long long part, long long total)
     return total > 0 ? 100.0 * (double)part / (double)total : 0.0;
 }
 
+static inline int ceilLog2(long long d)
+{
+    return d <= 1 ? 0 : 64 - __builtin_clzll((unsigned long long)(d - 1));
+}
+
+// For each j entry: the i distance to the last row that had the same j in its list
+void computeReuse(ReuseStats* r, int nrows, const long long* rowptr, const int* items)
+{
+    int nitems = 0;
+    for (long long k = 0; k < rowptr[nrows]; k++) {
+        nitems = items[k] >= nitems ? items[k] + 1 : nitems;
+    }
+    int* last_row = (int*)malloc((size_t)(nitems > 0 ? nitems : 1) * sizeof(int));
+    for (int j = 0; j < nitems; j++) last_row[j] = -1;
+
+    for (int i = 0; i < nrows; i++) {
+        for (long long k = rowptr[i]; k < rowptr[i + 1]; k++) {
+            const int j = items[k];
+            if (last_row[j] < 0) {
+                r->first++;
+            } else {
+                const int b = ceilLog2(i - last_row[j]);
+                r->dist[b < REUSE_DBINS ? b : REUSE_DBINS - 1]++;
+            }
+            last_row[j] = i;
+        }
+    }
+    r->samples++;
+    r->rows += nrows;
+    r->refs += rowptr[nrows];
+    free(last_row);
+}
+
+static void displayReuse(const ReuseStats* r, int clusters)
+{
+    const char* row  = clusters ? "i-cluster" : "atom";
+    const double rows = r->rows > 0 ? (double)r->rows : 1.0;
+    printf("\tNeighbor overlap across consecutive %ss (%lld list build%s):\n",
+        row,
+        r->samples,
+        r->samples == 1 ? "" : "s");
+    printf("\t\tj entries also in the previous %s's list: %.2f%% (%.4f of %.4f per %s)\n",
+        row,
+        pct(r->dist[0], r->refs),
+        (double)r->dist[0] / rows,
+        (double)r->refs / rows,
+        row);
+    printf("\t\tj entries also in one of the previous k %ss' lists (cumulative):", row);
+    long long cum = 0;
+    for (int b = 0; b < REUSE_DBINS; b++) {
+        cum += r->dist[b];
+        if (b <= 4 || b == 6 || b == 8 || b == 10) {
+            printf(" k=%lld %.1f%%%s", 1LL << b, pct(cum, r->refs), b < 10 ? "," : "");
+        }
+    }
+    printf("\n\t\tj entries in no earlier list (first use): %.2f%%\n",
+        pct(r->first, r->refs));
+}
+
 void displayStatistics(Parameter* param, Stats* stats, double* timer)
 {
 #ifdef COMPUTE_STATS
@@ -43,6 +103,7 @@ void displayStatistics(Parameter* param, Stats* stats, double* timer)
         stats->cpairs_within,
         stats->force_iters };
     double bytes = stats->bytes, time = stats->time;
+    ReuseStats reuse = stats->reuse;
 
 #ifdef _MPI
     long long csum[11];
@@ -55,6 +116,9 @@ void displayStatistics(Parameter* param, Stats* stats, double* timer)
     MPI_Reduce(&bytes, &bytes_sum, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
     MPI_Reduce(&time, &time_max, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
     memcpy(c, csum, sizeof(c));
+    const int nr = (int)(sizeof(ReuseStats) / sizeof(long long));
+    MPI_Reduce(&stats->reuse, &reuse, nr, MPI_LONG_LONG_INT, MPI_SUM, 0, MPI_COMM_WORLD);
+    reuse.samples /= nranks;
     bytes = bytes_sum;
     time  = time_max;
 #endif
@@ -118,6 +182,9 @@ void displayStatistics(Parameter* param, Stats* stats, double* timer)
     if (cpairs > 0 && iclusters > 0) {
         printf("\tCycles/cluster pair: %.4f\n",
             timer[FORCE] * param->proc_freq * 1e9 / cpairs);
+    }
+    if (reuse.samples > 0) {
+        displayReuse(&reuse, iclusters > 0);
     }
     printf("\tStatistics computation time (not in the timers): %.2fs\n", time);
 #else

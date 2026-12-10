@@ -395,7 +395,7 @@ int main(int argc, char** argv)
     timer[TOTAL]             = getTimeStamp();
     timer[FORCE]             = computeForce(&param, &atom, &neighbor, &stats);
 #ifdef COMPUTE_STATS
-    computeStats(&param, &atom, &neighbor, &stats);
+    computeStats(&param, &atom, &neighbor, &stats, 1);
 #endif
     timer[NEIGH]             = 0.0;
     timer[FORWARD]           = 0.0;
@@ -491,7 +491,7 @@ int main(int argc, char** argv)
 #endif
         timer[FORCE] += computeForce(&param, &atom, &neighbor, &stats);
 #ifdef COMPUTE_STATS
-        computeStats(&param, &atom, &neighbor, &stats);
+        computeStats(&param, &atom, &neighbor, &stats, reneigh);
 #endif
         timer[REVERSE] += reverse(&comm, &atom, &param);
         {

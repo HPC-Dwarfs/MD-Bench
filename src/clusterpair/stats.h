@@ -12,6 +12,8 @@
 #ifndef __STATS_H_
 #define __STATS_H_
 
-void computeStats(Parameter* param, Atom* atom, Neighbor* neighbor, Stats* stats);
+// rebuilt: the lists were built since the last call, so their overlap is sampled
+void computeStats(
+    Parameter* param, Atom* atom, Neighbor* neighbor, Stats* stats, int rebuilt);
 
 #endif

@@ -92,8 +92,40 @@ static inline void countPair(const Atom* atom,
     }
 }
 
+// The j-cluster list of each i-cluster in visit order, for the overlap of the lists
+static void sampleReuse(const Atom* atom,
+    const Neighbor* neighbor,
+    const int* numneigh,
+    Stats* stats)
+{
+    const int nci     = atom->Nclusters_local;
+    long long* rowptr = (long long*)malloc((nci + 1) * sizeof(long long));
+    rowptr[0]         = 0;
+    for (int ci = 0; ci < nci; ci++) {
+        rowptr[ci + 1] = rowptr[ci] + numneigh[ci];
+    }
+    int* items = (int*)malloc((rowptr[nci] > 0 ? rowptr[nci] : 1) * sizeof(int));
+#pragma omp parallel for schedule(static)
+    for (int ci = 0; ci < nci; ci++) {
+        for (int v = 0; v < numneigh[ci]; v++) {
+#if !defined(CUDA_TARGET) && !defined(CLUSTERPAIR_KERNEL_REF)
+            const int nim = neighbor->numneigh_inner_masked[ci];
+            const int k   = v < nim ? v : neighbor->numneigh_masked[ci] + (v - nim);
+#else
+            const int k = v;
+#endif
+            items[rowptr[ci] + v] = neighs(neighbor->neighbors, ci, k, nci, neighbor);
+        }
+    }
+
+    computeReuse(&stats->reuse, nci, rowptr, items);
+    free(rowptr);
+    free(items);
+}
+
 // Replays one force call: the entries the kernel visits and its M x N lanes per pair
-void computeStats(Parameter* param, Atom* atom, Neighbor* neighbor, Stats* stats)
+void computeStats(
+    Parameter* param, Atom* atom, Neighbor* neighbor, Stats* stats, int rebuilt)
 {
     const double S   = getTimeStamp();
     const int nci    = atom->Nclusters_local;
@@ -297,6 +329,9 @@ void computeStats(Parameter* param, Atom* atom, Neighbor* neighbor, Stats* stats
     stats->bytes += (double)atom->Nlocal * (sizeof(MD_FLOAT) * 6 + sizeof(int) + tsize) +
                     (double)entries * (sizeof(MD_FLOAT) * CLUSTER_N * ATOM_DIM +
                                           sizeof(int) + tsize * CLUSTER_N);
+    if (rebuilt) {
+        sampleReuse(atom, &nb, numneigh, stats);
+    }
 
 #ifdef CUDA_TARGET
     free(h_numneigh);
