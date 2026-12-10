@@ -35,15 +35,30 @@ static void sampleReuse(const Atom* atom,
         }
     }
 
-    computeReuse(&stats->reuse, nlocal, rowptr, items);
+    computeReuse(&stats->reuse, nlocal, rowptr, items, NULL, nlocal);
+    computeBalance(&stats->balance, nlocal, rowptr);
+    stats->reuse.locals += nlocal;
+    stats->reuse.ghosts += atom->Nghost;
     free(rowptr);
     free(items);
 }
 
-#define ADD_J(name, bytes)                                                               \
-    statsAddData(s->entry_data, sizeof(s->entry_data), &s->entry_bytes, name, bytes)
-#define ADD_I(name, bytes)                                                               \
-    statsAddData(s->row_data, sizeof(s->row_data), &s->row_bytes, name, bytes)
+#define ADD_J(name, load, store)                                                         \
+    statsAddData(s->entry_data,                                                          \
+        sizeof(s->entry_data),                                                           \
+        &s->entry_bytes,                                                                 \
+        &s->entry_store,                                                                 \
+        name,                                                                            \
+        load,                                                                            \
+        store)
+#define ADD_I(name, load, store)                                                         \
+    statsAddData(s->row_data,                                                            \
+        sizeof(s->row_data),                                                             \
+        &s->row_bytes,                                                                   \
+        &s->row_store,                                                                   \
+        name,                                                                            \
+        load,                                                                            \
+        store)
 
 // The data the kernels load and store per list entry and per i atom (all passes)
 static void describeData(
@@ -56,36 +71,51 @@ static void describeData(
     const int geom   = param->lj_comb_rule == LJ_COMB_GEOM;
     const int coul   = COULOMB_RULE != COULOMB_NONE;
     const int excl   = atom->molsize > 1;
-    s->entry_bytes = s->row_bytes = 0.0;
+    s->entry_bytes = s->row_bytes = s->entry_store = s->row_store = 0.0;
     s->entry_data[0] = s->row_data[0] = '\0';
     snprintf(s->entry_kind, sizeof(s->entry_kind), "j-atom");
 
     if (param->force_field == FF_EAM) {
         // Density pass: index, positions, types; force pass: the same and fp
-        ADD_J("index", 2 * I);
-        ADD_J("positions", 2 * 3 * F);
-        ADD_J("types", 2 * I);
-        ADD_J("fp", F);
-        ADD_I("positions", 2 * 3 * F);
-        ADD_I("types", 2 * I);
-        ADD_I("rho, fp", 2 * F);
+        ADD_J("index", 2 * I, 0);
+        ADD_J("positions", 2 * 3 * F, 0);
+        ADD_J("types", 2 * I, 0);
+        ADD_J("fp", F, 0);
+        ADD_I("positions", 2 * 3 * F, 0);
+        ADD_I("types", 2 * I, 0);
+        ADD_I("fp (store+load)", F, F);
     } else {
-        ADD_J("index", I);
-        ADD_J("positions", 3 * F);
-        ADD_J("types", matrix ? I : 0);
-        ADD_J("LJ parameters", geom ? 2 * F : 0);
-        ADD_J("charges", coul ? F : 0);
-        ADD_J("molecule ids", excl ? I : 0);
-        ADD_I("positions", 3 * F);
-        ADD_I("types", matrix ? I : 0);
-        ADD_I("LJ parameters", geom ? 2 * F : 0);
-        ADD_I("charges", coul ? F : 0);
-        ADD_I("molecule ids", excl ? I : 0);
+        ADD_J("index", I, 0);
+        ADD_J("positions", 3 * F, 0);
+        ADD_J("types", matrix ? I : 0, 0);
+        ADD_J("LJ parameters", geom ? 2 * F : 0, 0);
+        ADD_J("charges", coul ? F : 0, 0);
+        ADD_J("molecule ids", excl ? I : 0, 0);
+        ADD_I("positions", 3 * F, 0);
+        ADD_I("types", matrix ? I : 0, 0);
+        ADD_I("LJ parameters", geom ? 2 * F : 0, 0);
+        ADD_I("charges", coul ? F : 0, 0);
+        ADD_I("molecule ids", excl ? I : 0, 0);
     }
     // Half lists update the j forces: a load and a store
-    ADD_J("forces (load+store)", half ? 2 * 3 * F : 0);
-    ADD_I(half ? "forces (load+store)" : "forces (store)", (half ? 2 : 1) * 3 * F);
-    ADD_I("count", I);
+    ADD_J("forces (load+store)", half ? 3 * F : 0, half ? 3 * F : 0);
+    ADD_I(half ? "forces (load+store)" : "forces (store)", half ? 3 * F : 0, 3 * F);
+    ADD_I("count", I, 0);
+
+    // Resident bytes per atom: each array once; full lists store no ghost or j forces
+    const int eam   = param->force_field == FF_EAM;
+    s->atom_bytes   = 2 * 3 * F + (matrix || eam ? I : 0) + (geom && !eam ? 2 * F : 0) +
+                    (coul && !eam ? F : 0) + (excl && !eam ? I : 0) + (eam ? F : 0);
+    s->ghost_bytes  = s->atom_bytes - (half ? 0 : 3 * F);
+    s->jitem_bytes  = s->ghost_bytes;
+#ifdef ATOM_POSITION_AOS
+    s->pos_stride = 3 * F;
+#else
+    s->pos_stride = F;
+#endif
+    // Flops are counted for the LJ kernels (the formula of pairForceScalar())
+    s->flops_pair = param->force_field == FF_LJ ? pairFlops(0, geom, half) : 0;
+    s->flops_dist = s->flops_pair > 0 ? 8 : 0;
 }
 
 // Replays one force call: G atoms x T lanes per iteration (CPU: 1 x SIMD width)
@@ -235,6 +265,17 @@ void computeStats(
         describeData(param, atom, neighbor, stats);
         stats->bytes += (double)nlocal * stats->row_bytes +
                         (double)entries * stats->entry_bytes;
+        stats->bytes_store += (double)nlocal * stats->row_store +
+                              (double)entries * stats->entry_store;
+        stats->res_local += (double)nlocal * stats->atom_bytes;
+        stats->res_ghost += (double)atom->Nghost * stats->ghost_bytes;
+        stats->res_list += ((double)entries + nlocal) * sizeof(int);
+        // Every lane computes the distance, the force only the lanes of the force pass
+        const double flane = compress ? (double)force_iters * VECTOR_WIDTH
+                                      : (double)iters * width;
+        stats->flops_exec += (double)iters * width * stats->flops_dist +
+                             flane * (stats->flops_pair - stats->flops_dist);
+        stats->flops_useful += (double)within * stats->flops_pair;
         if (rebuilt) {
             sampleReuse(atom, neighbor, numneigh, stats);
         }

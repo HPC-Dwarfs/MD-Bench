@@ -118,15 +118,36 @@ static void sampleReuse(const Atom* atom,
         }
     }
 
-    computeReuse(&stats->reuse, nci, rowptr, items);
+    // i-cluster ci in the j-cluster index space, for the index distance
+    int* row_item = (int*)malloc((nci > 0 ? nci : 1) * sizeof(int));
+    for (int ci = 0; ci < nci; ci++) {
+        row_item[ci] = get_ncj_from_nci(ci);
+    }
+    computeReuse(&stats->reuse, nci, rowptr, items, row_item, get_ncj_from_nci(nci));
+    computeBalance(&stats->balance, nci, rowptr);
+    free(row_item);
+    stats->reuse.locals += atom->Nlocal;
+    stats->reuse.ghosts += atom->Nghost;
     free(rowptr);
     free(items);
 }
 
-#define ADD_J(name, bytes)                                                               \
-    statsAddData(s->entry_data, sizeof(s->entry_data), &s->entry_bytes, name, bytes)
-#define ADD_I(name, bytes)                                                               \
-    statsAddData(s->row_data, sizeof(s->row_data), &s->row_bytes, name, bytes)
+#define ADD_J(name, load, store)                                                         \
+    statsAddData(s->entry_data,                                                          \
+        sizeof(s->entry_data),                                                           \
+        &s->entry_bytes,                                                                 \
+        &s->entry_store,                                                                 \
+        name,                                                                            \
+        load,                                                                            \
+        store)
+#define ADD_I(name, load, store)                                                         \
+    statsAddData(s->row_data,                                                            \
+        sizeof(s->row_data),                                                             \
+        &s->row_bytes,                                                                   \
+        &s->row_store,                                                                   \
+        name,                                                                            \
+        load,                                                                            \
+        store)
 
 // The data the kernels load and store per list entry (j-cluster) and per i-cluster
 static void describeData(
@@ -140,31 +161,47 @@ static void describeData(
     const int geom   = param->lj_comb_rule == LJ_COMB_GEOM;
     const int coul   = COULOMB_RULE != COULOMB_NONE;
     const int excl   = atom->molsize > 1;
-    s->entry_bytes = s->row_bytes = 0.0;
+    s->entry_bytes = s->row_bytes = s->entry_store = s->row_store = 0.0;
     s->entry_data[0] = s->row_data[0] = '\0';
     snprintf(s->entry_kind, sizeof(s->entry_kind), "j-cluster of %d atoms", N);
 
-    ADD_J("index", I);
+    ADD_J("index", I, 0);
 #ifdef CUDA_TARGET
-    ADD_J("interaction mask", param->super_clustering ? I : 0);
+    ADD_J("interaction mask", param->super_clustering ? I : 0, 0);
 #endif
-    ADD_J("positions", N * ATOM_DIM * F);
-    ADD_J("atom ids", N * I);
-    ADD_J("types", matrix ? N * I : 0);
-    ADD_J("LJ parameters", geom ? N * 2 * F : 0);
-    ADD_J("charges", coul ? N * F : 0);
-    ADD_J("molecule ids", excl ? N * I : 0);
+    ADD_J("positions", N * ATOM_DIM * F, 0);
+    ADD_J("atom ids", N * I, 0);
+    ADD_J("types", matrix ? N * I : 0, 0);
+    ADD_J("LJ parameters", geom ? N * 2 * F : 0, 0);
+    ADD_J("charges", coul ? N * F : 0, 0);
+    ADD_J("molecule ids", excl ? N * I : 0, 0);
     // Half lists update the j forces: a load and a store
-    ADD_J("forces (load+store)", half ? N * 2 * 3 * F : 0);
+    ADD_J("forces (load+store)", half ? N * 3 * F : 0, half ? N * 3 * F : 0);
 
-    ADD_I("positions", M * ATOM_DIM * F);
-    ADD_I("atom ids", M * I);
-    ADD_I("types", matrix ? M * I : 0);
-    ADD_I("LJ parameters", geom ? M * 2 * F : 0);
-    ADD_I("charges", coul ? M * F : 0);
-    ADD_I("molecule ids", excl ? M * I : 0);
-    ADD_I(half ? "forces (load+store)" : "forces (store)", M * (half ? 2 : 1) * 3 * F);
-    ADD_I("count", I);
+    ADD_I("positions", M * ATOM_DIM * F, 0);
+    ADD_I("atom ids", M * I, 0);
+    ADD_I("types", matrix ? M * I : 0, 0);
+    ADD_I("LJ parameters", geom ? M * 2 * F : 0, 0);
+    ADD_I("charges", coul ? M * F : 0, 0);
+    ADD_I("molecule ids", excl ? M * I : 0, 0);
+    ADD_I(half ? "forces (load+store)" : "forces (store)",
+        half ? M * 3 * F : 0,
+        M * 3 * F);
+    ADD_I("count", I, 0);
+
+    // Resident bytes per slot: each array once; full lists store no ghost or j forces
+    s->atom_bytes  = (ATOM_DIM + 3) * F + I + (matrix ? I : 0) + (geom ? 2 * F : 0) +
+                    (coul ? F : 0) + (excl ? I : 0);
+    s->ghost_bytes = s->atom_bytes - (half ? 0 : 3 * F);
+    s->jitem_bytes = N * s->ghost_bytes;
+    s->pos_stride  = N * ATOM_DIM * F;
+    // Flops: pairForces() in the SIMD kernels, pairForceScalar() in the others
+#if defined(CUDA_TARGET) || defined(CLUSTERPAIR_KERNEL_REF)
+    s->flops_pair = param->force_field == FF_LJ ? pairFlops(0, geom, half) : 0;
+#else
+    s->flops_pair = param->force_field == FF_LJ ? pairFlops(1, geom, half) : 0;
+#endif
+    s->flops_dist = s->flops_pair > 0 ? 8 : 0;
 }
 
 // Replays one force call: the entries the kernel visits and its M x N lanes per pair
@@ -371,6 +408,23 @@ void computeStats(
     describeData(param, atom, neighbor, stats);
     stats->bytes += (double)nci * SCLUSTER_SIZE * stats->row_bytes +
                     (double)entries * stats->entry_bytes;
+    stats->bytes_store += (double)nci * SCLUSTER_SIZE * stats->row_store +
+                          (double)entries * stats->entry_store;
+#ifdef CUDA_TARGET
+    const int counts = 1;
+    const double list_entry = sizeof(int) * (param->super_clustering ? 2 : 1);
+#elif defined(CLUSTERPAIR_KERNEL_REF)
+    const int counts = 1;
+    const double list_entry = sizeof(int);
+#else
+    const int counts = 3; // inner, masked and inner masked counts
+    const double list_entry = sizeof(int);
+#endif
+    stats->res_local += (double)nci * SCLUSTER_SIZE * CLUSTER_M * stats->atom_bytes;
+    stats->res_ghost += (double)atom->Nclusters_ghost * CLUSTER_M * stats->ghost_bytes;
+    stats->res_list += (double)entries * list_entry + (double)nci * counts * sizeof(int);
+    stats->flops_exec += (double)lanes * stats->flops_pair;
+    stats->flops_useful += (double)within * stats->flops_pair;
     if (rebuilt) {
         sampleReuse(atom, &nb, numneigh, stats);
     }

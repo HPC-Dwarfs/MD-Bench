@@ -87,7 +87,7 @@ void createNeighbors(Atom* atom, Neighbor* neighbor, int pattern, int nneighs, i
     neighbor->maxneighs = maxneighs;
     for (int i = 0; i < atom->Nlocal; i++) {
         int neighptr[nneighs];
-        int j = (pattern == P_SEQ) ? (i + 1) : 0;
+        int j = (pattern == P_SEQ) ? (i + 1) % atom->Nlocal : 0;
         int m = (pattern == P_SEQ) ? atom->Nlocal : nneighs;
 
         for (int k = 0; k < nneighs; k++) {
@@ -259,11 +259,17 @@ int main(int argc, const char* argv[])
         atom->Nlocal++;
     }
 
-    const double estim_atom_volume      = (double)(atom->Nlocal * 3 * sizeof(MD_FLOAT));
-    const double estim_neighbors_volume = (double)(atom->Nlocal * (nneighs + 2) *
-                                                   sizeof(int));
-    const double estim_volume           = (double)(atom->Nlocal * 6 * sizeof(MD_FLOAT) +
-                                         estim_neighbors_volume);
+    // Resident data of a force call: the atom arrays the kernel touches and the lists
+    const int is_eam      = param.force_field == FF_EAM;
+    const int types       = is_eam || param.lj_comb_rule == LJ_COMB_MATRIX;
+    const int geom        = !is_eam && param.lj_comb_rule == LJ_COMB_GEOM;
+    const double atom_bytes = 6 * sizeof(MD_FLOAT) + (types ? sizeof(int) : 0) +
+                              (geom ? 2 * sizeof(MD_FLOAT) : 0) +
+                              (is_eam ? sizeof(MD_FLOAT) : 0);
+    const double estim_atom_volume      = (double)atom->Nlocal * atom_bytes;
+    const double estim_neighbors_volume = (double)atom->Nlocal *
+                                          ((double)nneighs * nreps + 1) * sizeof(int);
+    const double estim_volume           = estim_atom_volume + estim_neighbors_volume;
 
     if (!csv) {
         printf("Pattern: %s\n", pattern_str);
@@ -271,10 +277,17 @@ int main(int argc, const char* argv[])
         printf("Number of atoms: %d\n", natoms);
         printf("Number of neighbors per atom: %d\n", nneighs);
         printf("Number of times to replicate neighbor lists: %d\n", nreps);
-        printf("Estimated total data volume (kB): %.4f\n", estim_volume / 1000.0);
-        printf("Estimated atom data volume (kB): %.4f\n", estim_atom_volume / 1000.0);
-        printf("Estimated neighborlist data volume (kB): %.4f\n",
-            estim_neighbors_volume / 1000.0);
+        printf("Estimated resident data (KiB): %.4f\n", estim_volume / 1024.0);
+        printf("Estimated atom data (KiB): %.4f (%g B per atom: positions, forces%s%s%s)"
+               "\n",
+            estim_atom_volume / 1024.0,
+            atom_bytes,
+            types ? ", types" : "",
+            geom ? ", LJ parameters" : "",
+            is_eam ? ", fp" : "");
+        printf("Estimated neighbor list data (KiB): %.4f (%d entries per atom, counts)\n",
+            estim_neighbors_volume / 1024.0,
+            nneighs * nreps);
     }
 
     DEBUG_MESSAGE("Initializing neighbor lists...\n");
@@ -321,8 +334,8 @@ int main(int argc, const char* argv[])
                 cycles_per_neigh);
         }
     } else {
-        printf("steps,pattern,natoms,nneighs,nreps,total vol.(kB),atoms vol.(kB),neigh "
-               "vol.(kB),time(s),atom upds/s(M)");
+        printf("steps,pattern,natoms,nneighs,nreps,total vol.(KiB),atoms vol.(KiB),neigh "
+               "vol.(KiB),time(s),atom upds/s(M)");
         if (param.proc_freq > 0.0) {
             printf(",cy/atom,cy/neigh");
         }
@@ -334,9 +347,9 @@ int main(int argc, const char* argv[])
             natoms,
             nneighs,
             nreps,
-            estim_volume / 1.e3,
-            estim_atom_volume / 1.e3,
-            estim_neighbors_volume / 1.e3,
+            estim_volume / 1024.0,
+            estim_atom_volume / 1024.0,
+            estim_neighbors_volume / 1024.0,
             T_accum,
             atoms_updates_per_sec / 1.e6);
 

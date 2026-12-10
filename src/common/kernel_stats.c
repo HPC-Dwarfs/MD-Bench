@@ -15,6 +15,9 @@
 #ifdef _MPI
 #include <mpi.h>
 #endif
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 void initStats(Stats* s)
 {
@@ -28,15 +31,23 @@ static double pct(long long part, long long total)
     return total > 0 ? 100.0 * (double)part / (double)total : 0.0;
 }
 
-// Appends a data item ("name bytes") to desc and its bytes to total, if any
-void statsAddData(char* desc, size_t n, double* total, const char* name, double bytes)
+// Appends a data item ("name bytes") to desc, its bytes to total and its stores to stored
+void statsAddData(char* desc,
+    size_t n,
+    double* total,
+    double* stored,
+    const char* name,
+    double load,
+    double store)
 {
+    const double bytes = load + store;
     if (bytes <= 0) {
         return;
     }
     const size_t len = strlen(desc);
     snprintf(desc + len, n - len, "%s%s %g", len > 0 ? ", " : "", name, bytes);
     *total += bytes;
+    *stored += store;
 }
 
 static const char* fmtBytes(char* out, size_t n, double bytes)
@@ -82,13 +93,20 @@ static void displayData(
         fmtBytes(c, sizeof(c), row_atom * stats->row_bytes));
 }
 
+#define MAX3(a, b, c) ((a) > (b) ? ((a) > (c) ? (a) : (c)) : ((b) > (c) ? (b) : (c)))
+
 static inline int ceilLog2(long long d)
 {
     return d <= 1 ? 0 : 64 - __builtin_clzll((unsigned long long)(d - 1));
 }
 
-// For each j entry: the i distance to the last row that had the same j in its list
-void computeReuse(ReuseStats* r, int nrows, const long long* rowptr, const int* items)
+// Per j entry: i distance to the last row with that j, ghost use, distinct j per window
+void computeReuse(ReuseStats* r,
+    int nrows,
+    const long long* rowptr,
+    const int* items,
+    const int* row_item,
+    int ghost_start)
 {
     int nitems = 0;
     for (long long k = 0; k < rowptr[nrows]; k++) {
@@ -100,7 +118,22 @@ void computeReuse(ReuseStats* r, int nrows, const long long* rowptr, const int* 
     for (int i = 0; i < nrows; i++) {
         for (long long k = rowptr[i]; k < rowptr[i + 1]; k++) {
             const int j = items[k];
-            if (last_row[j] < 0) {
+            const int p = last_row[j];
+            r->ghost_refs += j >= ghost_start;
+            // Index distance to i (in the j index space) and runs of consecutive j
+            const long long base = row_item != NULL ? row_item[i] : i;
+            const long long dj   = j > base ? j - base : base - j;
+            const int bi         = ceilLog2(dj);
+            r->idist[bi < REUSE_IBINS ? bi : REUSE_IBINS - 1]++;
+            r->consec += k > rowptr[i] && j == items[k - 1] + 1;
+            // j is new in the windows [s, s + d) with p < s <= i that fit in the rows
+            for (int b = 0; b < REUSE_WBINS; b++) {
+                const int d  = 1 << b;
+                const int lo = MAX3(p + 1, i - d + 1, 0);
+                const int hi = i < nrows - d ? i : nrows - d;
+                r->wsum[b] += hi >= lo ? hi - lo + 1 : 0;
+            }
+            if (p < 0) {
                 r->first++;
             } else {
                 const int b = ceilLog2(i - last_row[j]);
@@ -109,13 +142,93 @@ void computeReuse(ReuseStats* r, int nrows, const long long* rowptr, const int* 
             last_row[j] = i;
         }
     }
+    for (int b = 0; b < REUSE_WBINS; b++) {
+        r->wcnt[b] += nrows >= (1 << b) ? nrows - (1 << b) + 1 : 0;
+    }
     r->samples++;
     r->rows += nrows;
     r->refs += rowptr[nrows];
     free(last_row);
 }
 
-static void displayReuse(const ReuseStats* r, int clusters)
+// Rows and list entries per thread of a static schedule (chunk 0: one block per thread)
+void computeBalance(BalanceStats* b, int nrows, const long long* rowptr)
+{
+#if defined(_OPENMP) && !defined(CUDA_TARGET)
+    omp_sched_t kind;
+    int chunk;
+    omp_get_schedule(&kind, &chunk);
+    const int nt = omp_get_max_threads();
+    b->threads   = nt;
+    b->chunk     = 0;
+    // A runtime schedule the kernels get: only static ones can be replayed
+    if (((int)kind & ~(int)omp_sched_monotonic) != (int)omp_sched_static) {
+        b->schedule = -1;
+        return;
+    }
+    b->schedule = chunk > 0 ? 1 : 0;
+    b->chunk    = chunk > 0 ? chunk : 0;
+    long long* rows = (long long*)calloc(nt, sizeof(long long));
+    long long* ents = (long long*)calloc(nt, sizeof(long long));
+    if (chunk > 0) {
+        for (int i = 0; i < nrows; i++) {
+            const int t = (i / chunk) % nt;
+            rows[t]++;
+            ents[t] += rowptr[i + 1] - rowptr[i];
+        }
+    } else {
+        // libgomp/LLVM: the first nrows % nt threads get one row more
+        const int q = nrows / nt, rem = nrows % nt;
+        for (int t = 0, start = 0; t < nt; t++) {
+            const int n = q + (t < rem);
+            rows[t]     = n;
+            ents[t]     = rowptr[start + n] - rowptr[start];
+            start += n;
+        }
+    }
+    double rmin = 1e300, rmax = 0, emin = 1e300, emax = 0, rsum = 0, esum = 0;
+    for (int t = 0; t < nt; t++) {
+        rmin = rows[t] < rmin ? rows[t] : rmin;
+        rmax = rows[t] > rmax ? rows[t] : rmax;
+        emin = ents[t] < emin ? ents[t] : emin;
+        emax = ents[t] > emax ? ents[t] : emax;
+        rsum += rows[t];
+        esum += ents[t];
+    }
+    b->rows_min += rmin;
+    b->rows_max += rmax;
+    b->rows_avg += rsum / nt;
+    b->ent_min += emin;
+    b->ent_max += emax;
+    b->ent_avg += esum / nt;
+    b->samples++;
+    free(rows);
+    free(ents);
+#else
+    (void)b;
+    (void)nrows;
+    (void)rowptr;
+#endif
+}
+
+// Flops of one pair force from the source formula: div/rcp/rsqrt one flop, FMA two
+int pairFlops(int cluster_simd, int geom, int half)
+{
+    // distance 8, reciprocal 1, r^-6 2-3, LJ factor 3-5, i force 6 (SIMD: 3 mul + 3 add)
+    int f = cluster_simd ? 21 : 23;
+    f += geom ? 2 : 0;                    // the combined C6/C12 or sigma6/epsilon
+    f += half ? (cluster_simd ? 3 : 6) : 0; // j force update
+#if COULOMB_RULE == COULOMB_RF
+    f += 6;
+#elif COULOMB_RULE == COULOMB_EWALD
+    f += PRECISION == 1 ? 31 : 41; // 9 plus the rational force correction
+#elif COULOMB_RULE == COULOMB_EWALD_TABLE
+    f += 13;
+#endif
+    return f;
+}
+
+static void displayReuse(const ReuseStats* r, int clusters, double jitem_bytes)
 {
     const char* row  = clusters ? "i-cluster" : "atom";
     const double rows = r->rows > 0 ? (double)r->rows : 1.0;
@@ -129,16 +242,155 @@ static void displayReuse(const ReuseStats* r, int clusters)
         (double)r->dist[0] / rows,
         (double)r->refs / rows,
         row);
-    printf("\t\tj entries also in one of the previous k %ss' lists (cumulative):", row);
+    printf("\t\tj entries in no earlier list (first use): %.2f%%\n",
+        pct(r->first, r->refs));
+    // Per d: share of j entries in one of the previous d lists, distinct j in d rows
+    printf("\t\tWindows of d consecutive %ss:\n", row);
+    printf("\t\t%8s %14s %12s %12s %12s\n",
+        "d",
+        "P(delta<=d)",
+        clusters ? "W(d) [j-cl]" : "W(d) [j]",
+        "W(d)/d",
+        "W(d) data");
     long long cum = 0;
     for (int b = 0; b < REUSE_DBINS; b++) {
         cum += r->dist[b];
-        if (b <= 4 || b == 6 || b == 8 || b == 10) {
-            printf(" k=%lld %.1f%%%s", 1LL << b, pct(cum, r->refs), b < 10 ? "," : "");
+        if (b >= REUSE_WBINS || (b > 4 && b % 2 == 1)) {
+            continue;
+        }
+        const int d = 1 << b;
+        if (r->wcnt[b] > 0) {
+            char sz[32];
+            const double w = (double)r->wsum[b] / r->wcnt[b];
+            printf("\t\t%8d %13.2f%% %12.1f %12.2f %12s\n",
+                d,
+                pct(cum, r->refs),
+                w,
+                w / d,
+                fmtBytes(sz, sizeof(sz), w * jitem_bytes));
+        } else {
+            printf("\t\t%8d %13.2f%% %12s %12s %12s\n",
+                d,
+                pct(cum, r->refs),
+                "-",
+                "-",
+                "-");
         }
     }
-    printf("\n\t\tj entries in no earlier list (first use): %.2f%%\n",
-        pct(r->first, r->refs));
+}
+
+// Atoms and list data a force call touches, and how much of the lists points to ghosts
+static void displayResident(const Stats* stats,
+    const ReuseStats* r,
+    long long calls,
+    double res_local,
+    double res_ghost,
+    double res_list)
+{
+    char a[32], b[32], c[32], d[32];
+    const double n = calls > 0 ? (double)calls : 1.0;
+    printf("\tResident data per force call: %s (local atoms %s, ghost atoms %s, "
+           "neighbor lists %s)\n",
+        fmtBytes(a, sizeof(a), (res_local + res_ghost + res_list) / n),
+        fmtBytes(b, sizeof(b), res_local / n),
+        fmtBytes(c, sizeof(c), res_ghost / n),
+        fmtBytes(d, sizeof(d), res_list / n));
+    printf("\tResident bytes per atom: local=%g, ghost=%g\n",
+        stats->atom_bytes,
+        stats->ghost_bytes);
+    if (r->samples > 0) {
+        printf("\tGhost atoms per local atom: %.4f, list entries pointing to ghosts: "
+               "%.2f%%\n",
+            r->locals > 0 ? (double)r->ghosts / r->locals : 0.0,
+            pct(r->ghost_refs, r->refs));
+    }
+}
+
+static void printMinMaxAvg(const char* what, double mn, double mx, double avg)
+{
+    printf("\t\t%-24s %14.1f %14.1f %14.1f %10.4f\n",
+        what,
+        mn,
+        mx,
+        avg,
+        avg > 0 ? mx / avg : 0.0);
+}
+
+// Work per OpenMP thread (replayed static schedule) and per MPI rank, if more than one
+static void displayBalance(const BalanceStats* b,
+    int nranks,
+    const double rank_min[2],
+    const double rank_max[2],
+    const double rank_avg[2],
+    int clusters)
+{
+    const char* rows = clusters ? "i-clusters" : "atoms";
+    char label[48];
+    if (b->threads > 1) {
+        if (b->schedule < 0) {
+            printf("\tOpenMP work per thread: not estimated, the schedule (OMP_SCHEDULE) "
+                   "is not static\n");
+        } else if (b->samples > 0) {
+            const double n = (double)b->samples;
+            if (b->schedule == 1) {
+                printf("\tOpenMP work per thread (%d threads, static schedule, chunk %d, "
+                       "%lld list build%s):\n",
+                    b->threads,
+                    b->chunk,
+                    b->samples,
+                    b->samples == 1 ? "" : "s");
+            } else {
+                printf("\tOpenMP work per thread (%d threads, static schedule, %lld list "
+                       "build%s):\n",
+                    b->threads,
+                    b->samples,
+                    b->samples == 1 ? "" : "s");
+            }
+            printf("\t\t%-24s %14s %14s %14s %10s\n", "", "min", "max", "avg", "max/avg");
+            snprintf(label, sizeof(label), "%s", rows);
+            printMinMaxAvg(label, b->rows_min / n, b->rows_max / n, b->rows_avg / n);
+            printMinMaxAvg("list entries",
+                b->ent_min / n,
+                b->ent_max / n,
+                b->ent_avg / n);
+        }
+    }
+    if (nranks > 1) {
+        printf("\tMPI work per rank (%d ranks, per force call):\n", nranks);
+        printf("\t\t%-24s %14s %14s %14s %10s\n", "", "min", "max", "avg", "max/avg");
+        snprintf(label, sizeof(label), "%s", rows);
+        printMinMaxAvg(label, rank_min[0], rank_max[0], rank_avg[0]);
+        printMinMaxAvg("list entries", rank_min[1], rank_max[1], rank_avg[1]);
+    }
+}
+
+// Distance in memory of each j to its i, and runs of j next to each other in memory
+static void displayLocality(const ReuseStats* r, int clusters, double pos_stride)
+{
+    const char* row = clusters ? "i-cluster" : "atom";
+    printf("\tNeighbor index distance |j - i| (%s, j index space):\n",
+        clusters ? "j-clusters" : "atoms");
+    printf("\t\t%10s %14s %16s\n", "|j-i| <= d", "entries (cum.)", "position bytes");
+    long long cum = 0;
+    for (int b = 0; b < REUSE_IBINS; b++) {
+        cum += r->idist[b];
+        if (b % 2 == 0 || cum == r->refs) {
+            char sz[32];
+            printf("\t\t%10lld %13.2f%% %16s\n",
+                1LL << b,
+                pct(cum, r->refs),
+                fmtBytes(sz, sizeof(sz), (double)(1LL << b) * pos_stride));
+            if (cum == r->refs) {
+                break;
+            }
+        }
+    }
+    const long long runs = r->refs - r->consec;
+    printf("\t\tj entries following j - 1 of the same %s's list (consecutive in memory): "
+           "%.2f%%, average run length %.2f\n",
+        row,
+        pct(r->consec, r->refs),
+        runs > 0 ? (double)r->refs / runs : 0.0);
 }
 
 void displayStatistics(Parameter* param, Stats* stats, double* timer)
@@ -156,24 +408,60 @@ void displayStatistics(Parameter* param, Stats* stats, double* timer)
         stats->outside,
         stats->cpairs_within,
         stats->force_iters };
-    double bytes = stats->bytes, time = stats->time;
+    double bytes = stats->bytes, store = stats->bytes_store, time = stats->time;
+    double res[3] = { stats->res_local, stats->res_ghost, stats->res_list };
+    double flops[2] = { stats->flops_exec, stats->flops_useful };
+    BalanceStats bal = stats->balance;
+    int nranks       = 1;
+    // Rows (atoms or i-clusters) and list entries of this rank per force call
+    const double ncalls = stats->calls > 0 ? (double)stats->calls : 1.0;
+    const long long nrows = stats->iclusters > 0 ? stats->iclusters : stats->atoms;
+    double rank_val[2]    = { nrows / ncalls, stats->list_entries / ncalls };
+    double rank_min[2]  = { rank_val[0], rank_val[1] };
+    double rank_max[2]  = { rank_val[0], rank_val[1] };
+    double rank_avg[2]  = { rank_val[0], rank_val[1] };
     ReuseStats reuse = stats->reuse;
 
 #ifdef _MPI
     long long csum[11];
-    double bytes_sum, time_max;
-    int nranks;
+    double bytes_sum, store_sum, time_max;
     MPI_Comm_rank(MPI_COMM_WORLD, &me);
     MPI_Comm_size(MPI_COMM_WORLD, &nranks);
     MPI_Reduce(c, csum, 11, MPI_LONG_LONG_INT, MPI_SUM, 0, MPI_COMM_WORLD);
     csum[0] /= nranks; // every rank does the same force calls
     MPI_Reduce(&bytes, &bytes_sum, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    MPI_Reduce(&store, &store_sum, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
     MPI_Reduce(&time, &time_max, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+    double res_sum[3];
+    MPI_Reduce(res, res_sum, 3, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    memcpy(res, res_sum, sizeof(res));
+    double flops_sum[2];
+    MPI_Reduce(flops, flops_sum, 2, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    memcpy(flops, flops_sum, sizeof(flops));
+    MPI_Reduce(rank_val, rank_min, 2, MPI_DOUBLE, MPI_MIN, 0, MPI_COMM_WORLD);
+    MPI_Reduce(rank_val, rank_max, 2, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+    MPI_Reduce(rank_val, rank_avg, 2, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    rank_avg[0] /= nranks;
+    rank_avg[1] /= nranks;
+    // OpenMP balance over the ranks: lowest minimum, highest maximum, mean average
+    double bmin[2] = { bal.rows_min, bal.ent_min };
+    double bmax[2] = { bal.rows_max, bal.ent_max };
+    double bavg[2] = { bal.rows_avg, bal.ent_avg }, rmin[2], rmax[2], ravg[2];
+    MPI_Reduce(bmin, rmin, 2, MPI_DOUBLE, MPI_MIN, 0, MPI_COMM_WORLD);
+    MPI_Reduce(bmax, rmax, 2, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+    MPI_Reduce(bavg, ravg, 2, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    bal.rows_min = rmin[0];
+    bal.ent_min  = rmin[1];
+    bal.rows_max = rmax[0];
+    bal.ent_max  = rmax[1];
+    bal.rows_avg = ravg[0] / nranks;
+    bal.ent_avg  = ravg[1] / nranks;
     memcpy(c, csum, sizeof(c));
     const int nr = (int)(sizeof(ReuseStats) / sizeof(long long));
     MPI_Reduce(&stats->reuse, &reuse, nr, MPI_LONG_LONG_INT, MPI_SUM, 0, MPI_COMM_WORLD);
     reuse.samples /= nranks;
     bytes = bytes_sum;
+    store = store_sum;
     time  = time_max;
 #endif
 
@@ -227,8 +515,22 @@ void displayStatistics(Parameter* param, Stats* stats, double* timer)
     if (stats->entry_bytes > 0) {
         displayData(stats, atoms, iclusters > 0 ? iclusters : atoms, entries);
     }
-    printf("\tUseful data volume for force computation (loads and stores): %.2fGB\n",
-        bytes * 1e-9);
+    printf("\tUseful data volume for force computation: %.2fGB (loads %.2fGB, stores "
+           "%.2fGB)\n",
+        bytes * 1e-9,
+        (bytes - store) * 1e-9,
+        store * 1e-9);
+    if (stats->flops_pair > 0 && bytes > 0) {
+        printf("\tFlops per pair: %d (force only, from the source formula, assuming "
+               "div/rcp/rsqrt as one flop and FMA as two)\n",
+            stats->flops_pair);
+        printf("\tArithmetic intensity: executed %.4f flop/B (%.2f GFlop, all computed "
+               "lanes), useful %.4f flop/B (%.2f GFlop, pairs within the cut-off)\n",
+            flops[0] / bytes,
+            flops[0] * 1e-9,
+            flops[1] / bytes,
+            flops[1] * 1e-9);
+    }
     if (iters > 0) {
         printf("\tCycles/SIMD iteration: %.4f\n",
             timer[FORCE] * param->proc_freq * 1e9 / iters);
@@ -241,8 +543,13 @@ void displayStatistics(Parameter* param, Stats* stats, double* timer)
         printf("\tCycles/cluster pair: %.4f\n",
             timer[FORCE] * param->proc_freq * 1e9 / cpairs);
     }
+    if (stats->atom_bytes > 0) {
+        displayResident(stats, &reuse, c[0], res[0], res[1], res[2]);
+    }
+    displayBalance(&bal, nranks, rank_min, rank_max, rank_avg, iclusters > 0);
     if (reuse.samples > 0) {
-        displayReuse(&reuse, iclusters > 0);
+        displayReuse(&reuse, iclusters > 0, stats->jitem_bytes);
+        displayLocality(&reuse, iclusters > 0, stats->pos_stride);
     }
     printf("\tStatistics computation time (not in the timers): %.2fs\n", time);
 #else
