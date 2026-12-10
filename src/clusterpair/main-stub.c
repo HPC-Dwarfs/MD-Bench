@@ -380,6 +380,9 @@ int main(int argc, const char* argv[])
 #endif
 
         T_accum += computeForce(&param, atom, &neighbor, &stats);
+#ifdef COMPUTE_STATS
+        computeStats(&param, atom, &neighbor, &stats);
+#endif
     }
 
 #ifdef CUDA_TARGET
@@ -432,7 +435,7 @@ int main(int argc, const char* argv[])
 
     double timer[NUMTIMER];
     timer[FORCE] = T_accum;
-    displayStatistics(atom, &param, &stats, timer);
+    displayStatistics(&param, &stats, timer);
     LIKWID_MARKER_CLOSE;
     return EXIT_SUCCESS;
 }

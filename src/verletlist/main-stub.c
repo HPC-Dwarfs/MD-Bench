@@ -348,7 +348,7 @@ int main(int argc, const char* argv[])
 
     double timer[NUMTIMER];
     timer[FORCE] = T_accum;
-    displayStatistics(atom, &param, &stats, timer);
+    displayStatistics(&param, &stats, timer);
     LIKWID_MARKER_CLOSE;
     return EXIT_SUCCESS;
 }

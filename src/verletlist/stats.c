@@ -5,183 +5,171 @@
  * license that can be found in the LICENSE file.
  */
 #include <stdio.h>
-
 #include <stdlib.h>
 
 #include <atom.h>
 #include <device.h>
+#include <force.h>
 #include <neighbor.h>
 #include <parameter.h>
 #include <stats.h>
-#include <timers.h>
+#include <timing.h>
 
-#ifdef _MPI
-#include <mpi.h>
-#endif
-
-void initStats(Stats* s)
-{
-    s->total_force_neighs   = 0;
-    s->total_force_iters    = 0;
-    s->atoms_within_cutoff  = 0;
-    s->atoms_outside_cutoff = 0;
-}
-
-// Collects the statistics of one force computation from the neighbor lists, outside of
-// the (timed) force kernels, so that every kernel variant reports the same numbers
+// Replays one force call: G atoms x T lanes per iteration (CPU: 1 x SIMD width)
 void computeStats(Parameter* param, Atom* atom, Neighbor* neighbor, Stats* stats)
 {
+    const double S   = getTimeStamp();
     const int nlocal = atom->Nlocal;
-    long long int neighs_sum = 0, iters_sum = 0;
-    long long int within_sum = 0, outside_sum = 0;
+    const int matrix = param->lj_comb_rule == LJ_COMB_MATRIX;
+    int lanes_atom = VECTOR_WIDTH, group = 1, passes = 1, compress = 0;
+    Atom view      = *atom;
+    Neighbor nb    = *neighbor;
+    const int* numneigh;
 
 #ifdef CUDA_TARGET
-    // GPU builds keep the neighbor lists on the device: copy only the counts
-    int* numneigh = (int*)malloc(nlocal * sizeof(int));
-    memcpyFromGPU(numneigh, neighbor->d_neighbor.numneigh_inner, nlocal * sizeof(int));
-    for (int i = 0; i < nlocal; i++) {
-        neighs_sum += numneigh[i];
-        iters_sum += (numneigh[i] + VECTOR_WIDTH - 1) / VECTOR_WIDTH;
-    }
-    free(numneigh);
+    // The lists, positions and (sorted) types are on the device
+    const int warp = deviceWarpSize();
+    const int half = neighbor->half_neigh;
+    const int tpa  = param->force_field == FF_LJ && !param->ref_kernel
+                         ? 1 << (half ? VL_TPA_LOG2_HALF : VL_TPA_LOG2_FULL)
+                         : 1;
+    lanes_atom     = tpa;
+    group          = warp / tpa;
+    snprintf(stats->model,
+        sizeof(stats->model),
+        "GPU %s kernel, %d %s per atom, %d atoms per warp of %d lanes",
+        tpa > 1 ? "optimized" : "one thread per atom",
+        tpa,
+        STATS_LANES(tpa),
+        group,
+        warp);
+
+    const size_t nall   = (size_t)atom->Nlocal + atom->Nghost;
+    const size_t nlist  = (size_t)nlocal * neighbor->d_neighbor.maxneighs;
+    int* h_numneigh     = (int*)malloc(nlocal * sizeof(int));
+    int* h_neighbors    = (int*)malloc(nlist * sizeof(int));
+    MD_FLOAT* h_x       = (MD_FLOAT*)malloc(nall * 3 * sizeof(MD_FLOAT));
+    int* h_type         = matrix ? (int*)malloc(nall * sizeof(int)) : NULL;
+    // The GPU kernels read the counts of the whole list (numneigh), not numneigh_inner
+    memcpyFromGPU(h_numneigh, neighbor->d_neighbor.numneigh, nlocal * sizeof(int));
+    memcpyFromGPU(h_neighbors, neighbor->d_neighbor.neighbors, nlist * sizeof(int));
+#ifdef ATOM_POSITION_AOS
+    memcpyFromGPU(h_x, atom->d_atom.x, nall * 3 * sizeof(MD_FLOAT));
+    view.x = h_x;
 #else
-    const int* numneigh      = neighbor->numneigh_inner;
-    const int* neighbors     = neighbor->neighbors;
-    const int matrix         = param->lj_comb_rule == LJ_COMB_MATRIX;
-    const MD_FLOAT cutsq     = param->cutforce * param->cutforce;
-    const int pad_as_outside = !neighbor->half_neigh;
-
-#pragma omp parallel for schedule(static) \
-    reduction(+ : neighs_sum, iters_sum, within_sum, outside_sum)
-    for (int i = 0; i < nlocal; i++) {
-        const int numneighs = numneigh[i];
-        const MD_FLOAT xtmp = atom_x(i);
-        const MD_FLOAT ytmp = atom_y(i);
-        const MD_FLOAT ztmp = atom_z(i);
-        const int tbase_i   = matrix ? atom->type[i] * atom->ntypes : 0;
-        long long int within = 0;
-
-        for (int k = 0; k < numneighs; k++) {
-            const int j         = neighs(neighbors, i, k, nlocal, neighbor);
-            const MD_FLOAT delx = xtmp - atom_x(j);
-            const MD_FLOAT dely = ytmp - atom_y(j);
-            const MD_FLOAT delz = ztmp - atom_z(j);
-            const MD_FLOAT rsq  = delx * delx + dely * dely + delz * delz;
-            const MD_FLOAT cut  = matrix ? atom->cutforcesq[tbase_i + atom->type[j]]
-                                         : cutsq;
-            within += rsq < cut;
-        }
-
-        neighs_sum += numneighs;
-        iters_sum += (numneighs + VECTOR_WIDTH - 1) / VECTOR_WIDTH;
-        within_sum += within;
-        outside_sum += numneighs - within;
-        // Padding lanes of the last SIMD iteration
-        if (pad_as_outside && numneighs % VECTOR_WIDTH > 0) {
-            outside_sum += VECTOR_WIDTH - (numneighs % VECTOR_WIDTH);
-        }
-    }
+    memcpyFromGPU(h_x, atom->d_atom.x, nall * sizeof(MD_FLOAT));
+    memcpyFromGPU(h_x + nall, atom->d_atom.y, nall * sizeof(MD_FLOAT));
+    memcpyFromGPU(h_x + 2 * nall, atom->d_atom.z, nall * sizeof(MD_FLOAT));
+    view.x = h_x;
+    view.y = h_x + nall;
+    view.z = h_x + 2 * nall;
 #endif
-
-    stats->total_force_neighs += neighs_sum;
-    stats->total_force_iters += iters_sum;
-    stats->atoms_within_cutoff += within_sum;
-    stats->atoms_outside_cutoff += outside_sum;
-}
-
-void displayStatistics(Atom* atom, Parameter* param, Stats* stats, double* timer)
-{
-    int me                   = 0;
-    long long int neigh_sum  = 0;
-    long long int forces_sum = 0;
-    long long int iters_sum  = 0;
-
-#ifdef _MPI
-    MPI_Comm_rank(MPI_COMM_WORLD, &me);
-    MPI_Reduce(&stats->total_force_neighs,
-        &neigh_sum,
-        1,
-        MPI_LONG_LONG_INT,
-        MPI_SUM,
-        0,
-        MPI_COMM_WORLD);
-    MPI_Reduce(&stats->total_force_iters,
-        &iters_sum,
-        1,
-        MPI_LONG_LONG_INT,
-        MPI_SUM,
-        0,
-        MPI_COMM_WORLD);
-
-    stats->total_force_neighs = neigh_sum;
-    stats->total_force_iters  = iters_sum;
-#endif
-
-#ifdef COMPUTE_STATS
-
-    double force_useful_volume = 1e-9 * ((double)(atom->Natoms * (param->ntimes + 1)) *
-                                                (sizeof(MD_FLOAT) * 6 + sizeof(int)) +
-                                            (double)(stats->total_force_neighs) *
-                                                (sizeof(MD_FLOAT) * 3 + sizeof(int)));
-    double avg_neigh           = stats->total_force_neighs /
-                       (double)(atom->Natoms * (param->ntimes + 1));
-    double avg_simd = stats->total_force_iters /
-                      (double)(atom->Natoms * (param->ntimes + 1));
-
-    if (param->lj_comb_rule != LJ_COMB_SINGLE) {
-        force_useful_volume += 1e-9 *
-                               (double)((atom->Natoms * (param->ntimes + 1)) +
-                                        stats->total_force_neighs) *
-                               sizeof(int);
+    if (matrix) {
+        memcpyFromGPU(h_type, atom->d_atom.type, nall * sizeof(int));
+        view.type = h_type;
     }
-    if (me == 0) {
-        printf("Statistics:\n");
-        printf("\tVector width: %d, Processor frequency: %.4f GHz\n",
+    nb.neighbors = h_neighbors;
+    nb.maxneighs = neighbor->d_neighbor.maxneighs;
+    nb.tpa_log2  = neighbor->d_neighbor.tpa_log2;
+    numneigh     = h_numneigh;
+#else
+    // EAM reads the whole list (numneigh) twice: density and force pass
+    numneigh = param->force_field == FF_EAM ? neighbor->numneigh
+                                            : neighbor->numneigh_inner;
+    if (param->force_field == FF_EAM) {
+        passes = 2;
+    }
+    if (param->force_field == FF_LJ && param->force_simd != SIMD_MODE_AUTOVEC) {
+        compress = param->force_simd == SIMD_MODE_INTRINSICS_COMPRESS;
+        snprintf(stats->model,
+            sizeof(stats->model),
+            "%s, %s, %d %s",
+            compress ? "intrinsics-compress (distance pass, compressed force pass)"
+                     : "intrinsics",
+            STATS_ISA_NAME,
             VECTOR_WIDTH,
-            param->proc_freq);
-        printf("\tAverage neighbors per atom: %.4f\n", avg_neigh);
-        printf("\tAverage SIMD iterations per atom: %.4f\n", avg_simd);
-        printf("\tTotal number of computed pair interactions: %lld\n",
-            stats->total_force_neighs);
-        printf("\tTotal number of SIMD iterations: %lld\n", stats->total_force_iters);
-        printf("\tUseful read data volume for force computation: %.2fGB\n",
-            force_useful_volume);
-        printf("\tCycles/SIMD iteration: %.4f\n",
-            timer[FORCE] * param->proc_freq * 1e9 / stats->total_force_iters);
+            STATS_LANES(VECTOR_WIDTH));
+    } else {
+        snprintf(stats->model,
+            sizeof(stats->model),
+            "%s, auto-vectorized over the neighbors (assuming %s, %d %s)",
+            param->force_field == FF_EAM        ? "EAM (2 passes)"
+            : param->force_field == FF_LJ_TABLE ? "tabulated LJ"
+                                                : "plain C",
+            STATS_ISA_NAME,
+            VECTOR_WIDTH,
+            STATS_LANES(VECTOR_WIDTH));
     }
-
-    long long int within_cutoff_sum  = 0;
-    long long int outside_cutoff_sum = 0;
-
-#ifdef _MPI
-    MPI_Reduce(&stats->atoms_within_cutoff,
-        &within_cutoff_sum,
-        1,
-        MPI_LONG_LONG_INT,
-        MPI_SUM,
-        0,
-        MPI_COMM_WORLD);
-    MPI_Reduce(&stats->atoms_outside_cutoff,
-        &outside_cutoff_sum,
-        1,
-        MPI_LONG_LONG_INT,
-        MPI_SUM,
-        0,
-        MPI_COMM_WORLD);
-    stats->atoms_within_cutoff  = within_cutoff_sum;
-    stats->atoms_outside_cutoff = outside_cutoff_sum;
 #endif
 
-    const double eff_pct = (double)stats->atoms_within_cutoff /
-                           (double)(stats->atoms_within_cutoff +
-                                    stats->atoms_outside_cutoff) *
-                           100.0;
-    if (me == 0 && stats->atoms_within_cutoff + stats->atoms_outside_cutoff > 0) {
-        printf("\tAtoms within/outside cutoff radius: %lld/%lld (%.2f%%)\n",
-            stats->atoms_within_cutoff,
-            stats->atoms_outside_cutoff,
-            eff_pct);
+    {
+        const Atom* atom         = &view;
+        const Neighbor* neighbor = &nb;
+        const int* neighbors     = neighbor->neighbors;
+        const MD_FLOAT cutsq     = param->cutforce * param->cutforce;
+        const int ngroups        = (nlocal + group - 1) / group;
+        long long entries = 0, iters = 0, within = 0, outside = 0, force_iters = 0;
+
+#pragma omp parallel for schedule(static)                                               \
+    reduction(+ : entries, iters, within, outside, force_iters)
+        for (int g = 0; g < ngroups; g++) {
+            int longest = 0;
+            for (int i = g * group; i < (g + 1) * group && i < nlocal; i++) {
+                const int numneighs = numneigh[i];
+                const MD_FLOAT xtmp = atom_x(i);
+                const MD_FLOAT ytmp = atom_y(i);
+                const MD_FLOAT ztmp = atom_z(i);
+                const int tbase_i   = matrix ? atom->type[i] * atom->ntypes : 0;
+                long long in        = 0;
+
+                for (int k = 0; k < numneighs; k++) {
+                    const int j         = neighs(neighbors, i, k, nlocal, neighbor);
+                    const MD_FLOAT delx = xtmp - atom_x(j);
+                    const MD_FLOAT dely = ytmp - atom_y(j);
+                    const MD_FLOAT delz = ztmp - atom_z(j);
+                    const MD_FLOAT rsq  = delx * delx + dely * dely + delz * delz;
+                    const MD_FLOAT cut  = matrix
+                                              ? atom->cutforcesq[tbase_i + atom->type[j]]
+                                              : cutsq;
+                    in += rsq < cut;
+                }
+
+                const int n = (numneighs + lanes_atom - 1) / lanes_atom;
+                longest     = n > longest ? n : longest;
+                entries += numneighs;
+                within += in;
+                outside += numneighs - in;
+                force_iters += (in + VECTOR_WIDTH - 1) / VECTOR_WIDTH;
+            }
+            iters += longest;
+        }
+
+        const int width = group * lanes_atom;
+        stats->width    = width;
+        stats->passes   = passes;
+        stats->calls++;
+        stats->atoms += nlocal;
+        stats->list_entries += entries;
+        stats->iters += passes * iters;
+        stats->lanes += passes * iters * width;
+        stats->within += within;
+        stats->outside += outside;
+        if (compress) {
+            stats->force_iters += force_iters;
+        }
+
+        // i: position, force, count; j: position, index; types unless single-type rule
+        const int tsize = param->lj_comb_rule != LJ_COMB_SINGLE ? sizeof(int) : 0;
+        const double bytes_i = sizeof(MD_FLOAT) * 6 + sizeof(int) + tsize;
+        const double bytes_j = sizeof(MD_FLOAT) * 3 + sizeof(int) + tsize;
+        stats->bytes += passes * ((double)nlocal * bytes_i + (double)entries * bytes_j);
     }
 
+#ifdef CUDA_TARGET
+    free(h_numneigh);
+    free(h_neighbors);
+    free(h_x);
+    free(h_type);
 #endif
+    stats->time += getTimeStamp() - S;
 }

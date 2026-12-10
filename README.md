@@ -149,9 +149,11 @@ Must be set explicitly; common values: `gfx90a` (MI250X), `gfx940` (MI300A),
 - `XTC_OUTPUT`: Enable XTC trajectory output (GROMACS file format)
 - `MEM_TRACER`: Trace memory addresses for cache simulation (true or false)
 - `INDEX_TRACER`: Trace indexes and distances for gather-MD analysis (true or false)
-- `COMPUTE_STATS`: Compute and print additional runtime statistics. The C kernels (the
-verletlist kernel with `--force-simd autovec` and the cluster-pair reference kernel) also
-count the pairs inside and outside of the cut-off.
+- `COMPUTE_STATS`: Compute and print kernel statistics. After every force call,
+`computeStats()` replays the work of the selected kernel on its neighbor lists, outside of
+the timed kernel (its time is excluded from the timers): SIMD (GPU: warp) iterations,
+lanes inside/outside of the cut-off or masked, cluster pairs and the useful data volume.
+Auto-vectorized kernels are assumed to use the SIMD width of the build's ISA.
 
 The former build options `LJ_COMB_RULE`, `ACCURATE_RECIPROCAL`, `KERNEL_PREFETCH`,
 `SORT_ATOMS`, `USE_SIMD_KERNEL`/`SIMD_COMPRESS`, `USE_SIMD_NEIGHBOR`, `LJ_TABLE_INDEX`,

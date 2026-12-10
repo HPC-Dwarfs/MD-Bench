@@ -228,10 +228,6 @@ MD_ALWAYS_INLINE void iClusterHalf2xnn(Parameter* param,
         reduceEnergies((CLUSTER_M / 2), &e_half, 0.5, ec, elj);
     }
 
-    addStat(stats->calculated_forces, 1);
-    addStat(stats->num_neighs, numneighs);
-    addStat(stats->force_iters,
-        (long long int)((double)numneighs * CLUSTER_M / CLUSTER_N));
 }
 
 double VARIANT_NAME(computeForceLJ2xnnHalfNeigh)(
@@ -408,9 +404,6 @@ MD_ALWAYS_INLINE void iClusterFull2xnn(Atom* atom,
     // A full list has every pair twice
     if (energy) reduceEnergies((CLUSTER_M / 2), &e, 0.5, ec, elj);
 
-    addStat(stats->calculated_forces, 1);
-    addStat(stats->num_neighs, numneighs);
-    addStat(stats->force_iters, (long long int)((double)numneighs));
 }
 
 double VARIANT_NAME(computeForceLJ2xnnFullNeigh)(

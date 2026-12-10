@@ -5,156 +5,304 @@
  * license that can be found in the LICENSE file.
  */
 #include <stdio.h>
+#include <stdlib.h>
 
 #include <atom.h>
+#include <device.h>
 #include <force.h>
+#include <neighbor.h>
 #include <parameter.h>
 #include <stats.h>
-#include <timers.h>
+#include <timing.h>
 
-#ifdef _MPI
-#include <mpi.h>
+#ifdef CUDA_TARGET
+// Device copies of the lists and positions (force_lj_cuda_common.cu)
+extern MD_FLOAT* cuda_cl_x;
+extern int* cuda_neighbors;
+extern unsigned int* cuda_neighbors_imask;
+extern int* cuda_numneigh_inner;
+// Cluster c and atom slot s of the GPU layouts (i- and j-clusters index alike, M == N)
+#define POS_X(c, s)    (CJ_VECTOR_BASE_INDEX(c) + CL_X_INDEX(s))
+#define POS_Y(c, s)    (CJ_VECTOR_BASE_INDEX(c) + CL_Y_INDEX(s))
+#define POS_Z(c, s)    (CJ_VECTOR_BASE_INDEX(c) + CL_Z_INDEX(s))
+#define ID_I(c, s)     (CJ_SCALAR_BASE_INDEX(c) + (s))
+#define POSI_X(c, s)   POS_X(c, s)
+#define POSI_Y(c, s)   POS_Y(c, s)
+#define POSI_Z(c, s)   POS_Z(c, s)
+#else
+#define POSI_X(c, s) (CI_VECTOR3_BASE_INDEX(c) + CL_X_INDEX_3D(s))
+#define POSI_Y(c, s) (CI_VECTOR3_BASE_INDEX(c) + CL_Y_INDEX_3D(s))
+#define POSI_Z(c, s) (CI_VECTOR3_BASE_INDEX(c) + CL_Z_INDEX_3D(s))
+#define POS_X(c, s)  (CJ_VECTOR3_BASE_INDEX(c) + CL_X_INDEX_3D(s))
+#define POS_Y(c, s)  (CJ_VECTOR3_BASE_INDEX(c) + CL_Y_INDEX_3D(s))
+#define POS_Z(c, s)  (CJ_VECTOR3_BASE_INDEX(c) + CL_Z_INDEX_3D(s))
+#define ID_I(c, s)   (CI_SCALAR_BASE_INDEX(c) + (s))
 #endif
+#define ID_J(c, s) (CJ_SCALAR_BASE_INDEX(c) + (s))
 
-void initStats(Stats* s)
+typedef struct {
+    long long within, outside;
+} PairCount;
+
+// Not a self (or, with half lists, mirrored) pair, the condition of the reference kernels
+static inline int offDiagonal(int ci, int cii, int cj, int cjj, int half)
 {
-    s->calculated_forces       = 0;
-    s->num_neighs              = 0;
-    s->force_iters             = 0;
-    s->atoms_within_cutoff     = 0;
-    s->atoms_outside_cutoff    = 0;
-    s->clusters_within_cutoff  = 0;
-    s->clusters_outside_cutoff = 0;
+#if CLUSTER_M == CLUSTER_N
+    return half ? (CJ0_FROM_CI(ci) != cj || cii < cjj)
+                : (CJ0_FROM_CI(ci) != cj || cii != cjj);
+#elif CLUSTER_M < CLUSTER_N
+    const int ii = cii + CLUSTER_M * (ci & 0x1);
+    return half ? (CJ0_FROM_CI(ci) != cj || ii < cjj)
+                : (CJ0_FROM_CI(ci) != cj || ii != cjj);
+#else
+    return half ? (CJ0_FROM_CI(ci) != cj || cii < cjj) &&
+                      (CJ1_FROM_CI(ci) != cj || cii < cjj + CLUSTER_N)
+                : (CJ0_FROM_CI(ci) != cj || cii != cjj) &&
+                      (CJ1_FROM_CI(ci) != cj || cii != cjj + CLUSTER_N);
+#endif
 }
 
-void displayStatistics(Atom* atom, Parameter* param, Stats* stats, double* timer)
+// Counts the pair of one kernel lane; masked pairs (padding, diagonal) count as neither
+static inline void countPair(const Atom* atom,
+    const MD_FLOAT* cl_x,
+    const Parameter* param,
+    int ci,
+    int cii,
+    int cj,
+    int cjj,
+    int active,
+    PairCount* pc)
 {
-    int me                     = 0;
-    long long int neigh_sum    = 0;
-    long long int forces_sum   = 0;
-    long long int iters_sum    = 0;
-    long long int Ncluster_sum = 0;
+    const int si = ID_I(ci, cii), sj = ID_J(cj, cjj);
+    if (!active || atom->cl_id[si] < 0 || atom->cl_id[sj] < 0) {
+        return;
+    }
+    const MD_FLOAT delx = cl_x[POSI_X(ci, cii)] - cl_x[POS_X(cj, cjj)];
+    const MD_FLOAT dely = cl_x[POSI_Y(ci, cii)] - cl_x[POS_Y(cj, cjj)];
+    const MD_FLOAT delz = cl_x[POSI_Z(ci, cii)] - cl_x[POS_Z(cj, cjj)];
+    const MD_FLOAT rsq  = delx * delx + dely * dely + delz * delz;
+    const MD_FLOAT cut  = param->lj_comb_rule == LJ_COMB_MATRIX
+                              ? atom->cutforcesq[atom->cl_t[si] * atom->ntypes +
+                                                 atom->cl_t[sj]]
+                              : param->cutforce * param->cutforce;
+    if (rsq < cut) {
+        pc->within++;
+    } else {
+        pc->outside++;
+    }
+}
 
-#ifdef _MPI
-    MPI_Comm_rank(MPI_COMM_WORLD, &me);
-    MPI_Reduce(&stats->num_neighs,
-        &neigh_sum,
-        1,
-        MPI_LONG_LONG_INT,
-        MPI_SUM,
-        0,
-        MPI_COMM_WORLD);
-    MPI_Reduce(&stats->calculated_forces,
-        &forces_sum,
-        1,
-        MPI_LONG_LONG_INT,
-        MPI_SUM,
-        0,
-        MPI_COMM_WORLD);
-    MPI_Reduce(&stats->force_iters,
-        &iters_sum,
-        1,
-        MPI_LONG_LONG_INT,
-        MPI_SUM,
-        0,
-        MPI_COMM_WORLD);
-    MPI_Reduce(&atom->Nclusters_local,
-        &Ncluster_sum,
-        1,
-        MPI_LONG_LONG_INT,
-        MPI_SUM,
-        0,
-        MPI_COMM_WORLD);
+// Replays one force call: the entries the kernel visits and its M x N lanes per pair
+void computeStats(Parameter* param, Atom* atom, Neighbor* neighbor, Stats* stats)
+{
+    const double S   = getTimeStamp();
+    const int nci    = atom->Nclusters_local;
+    const int half   = neighbor->half_neigh;
+    const int MN     = CLUSTER_M * CLUSTER_N;
+    const int* numneigh;
+    const int* neighbors;
+    const MD_FLOAT* cl_x;
+    Neighbor nb = *neighbor;
 
-    stats->num_neighs        = neigh_sum;
-    stats->calculated_forces = forces_sum;
-    stats->force_iters       = iters_sum;
-    atom->Nclusters_local    = Ncluster_sum;
-
+#ifdef CUDA_TARGET
+    // The pruned lists and the positions are on the device
+    const int warp      = deviceWarpSize();
+    const int super     = param->super_clustering;
+    const int ref       = param->ref_kernel;
+    const int iter_cp   = (MN + warp - 1) / warp; // warp iterations per cluster pair
+    const size_t nlist  = (size_t)nci * neighbor->maxneighs;
+    const size_t nslots = ((size_t)nci * SCLUSTER_SIZE + atom->Nclusters_ghost + 1) *
+                          CLUSTER_M * ATOM_DIM;
+    int* h_numneigh        = (int*)malloc(nci * sizeof(int));
+    int* h_neighbors       = (int*)malloc(nlist * sizeof(int));
+    unsigned int* h_imask  = super ? (unsigned int*)malloc(nlist * sizeof(unsigned int))
+                                   : NULL;
+    MD_FLOAT* h_cl_x       = (MD_FLOAT*)malloc(nslots * sizeof(MD_FLOAT));
+    memcpyFromGPU(h_numneigh, cuda_numneigh_inner, nci * sizeof(int));
+    memcpyFromGPU(h_neighbors, cuda_neighbors, nlist * sizeof(int));
+    memcpyFromGPU(h_cl_x, cuda_cl_x, nslots * sizeof(MD_FLOAT));
+    if (super) {
+        memcpyFromGPU(h_imask, cuda_neighbors_imask, nlist * sizeof(unsigned int));
+        nb.neighbors_imask = h_imask;
+    }
+    nb.neighbors = h_neighbors;
+    numneigh     = h_numneigh;
+    neighbors    = h_neighbors;
+    cl_x         = h_cl_x;
+    const int width = warp;
+    snprintf(stats->model,
+        sizeof(stats->model),
+        "GPU %s%s kernel (%dx%d clusters), %d threads per cluster pair, warps of %d "
+        "lanes",
+        super ? "super-cluster" : "gpusimple",
+        ref ? " reference" : "",
+        CLUSTER_M,
+        CLUSTER_N,
+        MN,
+        warp);
+#else
+#ifdef CLUSTERPAIR_KERNEL_REF
+    // Plain C: each real i-atom loops over the N atoms of the j-cluster
+    const int width   = VECTOR_WIDTH;
+    const int iter_jn = (CLUSTER_N + VECTOR_WIDTH - 1) / VECTOR_WIDTH;
+    snprintf(stats->model,
+        sizeof(stats->model),
+        "%s kernel (%dx%d clusters), j-cluster loop auto-vectorized (assuming %s, %d "
+        "%s)",
+        KERNEL_NAME,
+        CLUSTER_M,
+        CLUSTER_N,
+        STATS_ISA_NAME,
+        VECTOR_WIDTH,
+        STATS_LANES(VECTOR_WIDTH));
+#else
+    // SIMD kernels: M x N lanes per cluster pair, VECTOR_WIDTH per instruction
+    const int width = VECTOR_WIDTH;
+    snprintf(stats->model,
+        sizeof(stats->model),
+        "%s kernel (%dx%d clusters), %s, %d lanes",
+        KERNEL_NAME,
+        CLUSTER_M,
+        CLUSTER_N,
+        STATS_ISA_NAME,
+        VECTOR_WIDTH);
+#endif
+    numneigh  = neighbor->numneigh_inner;
+    neighbors = neighbor->neighbors;
+    cl_x      = atom->cl_x;
 #endif
 
-#ifdef COMPUTE_STATS
+    long long entries = 0, cpairs = 0, cpairs_within = 0, iters = 0, lanes = 0;
+    long long within = 0, outside = 0;
 
-    const int MxN            = CLUSTER_M * CLUSTER_N;
-    double avgAtomsCluster   = (double)(atom->Natoms) / (double)(atom->Nclusters_local);
-    double forceUsefulVolume = 1e-9 *
-                               ((double)(atom->Natoms * (param->ntimes + 1)) *
-                                       (sizeof(MD_FLOAT) * 6 + sizeof(int)) +
-                                   (double)(stats->num_neighs) *
-                                       (sizeof(MD_FLOAT) * ATOM_DIM + sizeof(int)));
-    double avgNeighAtom = (stats->num_neighs * MxN) /
-                          (double)(atom->Natoms * (param->ntimes + 1));
-    double avgNeighCluster = (double)(stats->num_neighs) /
-                             (double)(stats->calculated_forces);
-    double avgSimd = stats->force_iters / (double)(atom->Natoms * (param->ntimes + 1));
-
-    if (param->lj_comb_rule != LJ_COMB_SINGLE) {
-        forceUsefulVolume += 1e-9 *
-                             (double)((atom->Natoms * (param->ntimes + 1)) +
-                                      stats->num_neighs) *
-                             sizeof(int);
-    }
-    if (me == 0) {
-        printf("Statistics:\n");
-        printf("\tVector width: %d, Processor frequency: %.4f GHz\n",
-            VECTOR_WIDTH,
-            param->proc_freq);
-        printf("\tAverage atoms per cluster: %.4f\n", avgAtomsCluster);
-        printf("\tAverage neighbors per atom: %.4f\n", avgNeighAtom);
-        printf("\tAverage neighbors per cluster: %.4f\n", avgNeighCluster);
-        printf("\tAverage SIMD iterations per atom: %.4f\n", avgSimd);
-        printf("\tTotal number of computed pair interactions: %lld\n",
-            stats->num_neighs * MxN);
-        printf("\tTotal number of SIMD iterations: %lld\n", stats->force_iters);
-        printf("\tUseful read data volume for force computation: %.2fGB\n",
-            forceUsefulVolume);
-        printf("\tCycles/SIMD iteration: %.4f\n",
-            timer[FORCE] * param->proc_freq * 1e9 / stats->force_iters);
-    }
-
-    // Only the C (non-SIMD) kernels count the pairs inside and outside of the cut-off
-    long long int within_cutoff_sum  = 0;
-    long long int outside_cutoff_sum = 0;
-
-#ifdef _MPI
-    MPI_Reduce(&stats->atoms_within_cutoff,
-        &within_cutoff_sum,
-        1,
-        MPI_LONG_LONG_INT,
-        MPI_SUM,
-        0,
-        MPI_COMM_WORLD);
-    MPI_Reduce(&stats->atoms_outside_cutoff,
-        &outside_cutoff_sum,
-        1,
-        MPI_LONG_LONG_INT,
-        MPI_SUM,
-        0,
-        MPI_COMM_WORLD);
-    stats->atoms_within_cutoff  = within_cutoff_sum;
-    stats->atoms_outside_cutoff = outside_cutoff_sum;
+#pragma omp parallel for schedule(static)                                               \
+    reduction(+ : entries, cpairs, cpairs_within, iters, lanes, within, outside)
+    for (int ci = 0; ci < nci; ci++) {
+        const Neighbor* neighbor = &nb;
+#ifdef CUDA_TARGET
+        const int nvisit = numneigh[ci];
+#elif defined(CLUSTERPAIR_KERNEL_REF)
+        const int nvisit = numneigh[ci];
+#else
+        // The SIMD kernels visit the inner masked and then the inner unmasked entries
+        const int nmasked       = neighbor->numneigh_masked[ci];
+        const int ninner_masked = neighbor->numneigh_inner_masked[ci];
+        const int nvisit        = numneigh[ci];
 #endif
 
-    const double atoms_eff = (double)stats->atoms_within_cutoff /
-                             (double)(stats->atoms_within_cutoff +
-                                      stats->atoms_outside_cutoff) *
-                             100.0;
-    if (me == 0 && stats->atoms_within_cutoff + stats->atoms_outside_cutoff > 0) {
-        printf("\tAtoms within/outside cutoff radius: %lld/%lld (%.2f%%)\n",
-            stats->atoms_within_cutoff,
-            stats->atoms_outside_cutoff,
-            atoms_eff);
-    }
-    const double clusters_eff = (double)stats->clusters_within_cutoff /
-                                (double)(stats->clusters_within_cutoff +
-                                         stats->clusters_outside_cutoff) *
-                                100.0;
-    if (me == 0 && stats->clusters_within_cutoff + stats->clusters_outside_cutoff > 0) {
-        printf("\tClusters within/outside cutoff radius: %lld/%lld (%.2f%%)\n",
-            stats->clusters_within_cutoff,
-            stats->clusters_outside_cutoff,
-            clusters_eff);
+        for (int v = 0; v < nvisit; v++) {
+#if !defined(CUDA_TARGET) && !defined(CLUSTERPAIR_KERNEL_REF)
+            const int k = v < ninner_masked ? v : nmasked + (v - ninner_masked);
+#else
+            const int k = v;
+#endif
+            const int cj = neighs(neighbors, ci, k, nci, neighbor);
+            entries++;
+
+#if defined(CUDA_TARGET)
+            if (super) {
+                // Sub-clusters of super-cluster ci against j-cluster cj
+                const unsigned int imask = neighs(neighbor->neighbors_imask,
+                    ci,
+                    k,
+                    nci,
+                    neighbor);
+                const int ncj_local = nci * SCLUSTER_SIZE;
+                const int cj_real   = (half && cj >= ncj_local)
+                                          ? atom->border_map[cj - ncj_local]
+                                          : cj;
+                for (int sci_ci = 0; sci_ci < SCLUSTER_SIZE; sci_ci++) {
+                    const int sub = ci * SCLUSTER_SIZE + sci_ci;
+                    // Only i-clusters up to the j-cluster with half lists
+                    const int on = ((imask >> sci_ci) & 1u) && !(half && sub > cj_real);
+                    if (!on && !ref) {
+                        continue; // the optimized kernel skips the whole sub-cluster
+                    }
+                    PairCount pc = { 0, 0 };
+                    for (int cii = 0; cii < CLUSTER_M; cii++) {
+                        for (int cjj = 0; cjj < CLUSTER_N; cjj++) {
+                            const int diag = sub == cj_real &&
+                                             (half ? cii >= cjj : cii == cjj);
+                            countPair(atom,
+                                cl_x,
+                                param,
+                                sub,
+                                cii,
+                                cj,
+                                cjj,
+                                on && !diag,
+                                &pc);
+                        }
+                    }
+                    iters += iter_cp;
+                    lanes += (long long)iter_cp * width;
+                    within += pc.within;
+                    outside += pc.outside;
+                    cpairs += on;
+                    cpairs_within += pc.within > 0;
+                }
+                continue;
+            }
+#endif
+            PairCount pc = { 0, 0 };
+            for (int cii = 0; cii < CLUSTER_M; cii++) {
+#if !defined(CUDA_TARGET) && defined(CLUSTERPAIR_KERNEL_REF)
+                // The reference kernel skips the padding i-atoms
+                if (atom->cl_id[ID_I(ci, cii)] < 0) {
+                    continue;
+                }
+                iters += iter_jn;
+                lanes += (long long)iter_jn * width;
+#endif
+                for (int cjj = 0; cjj < CLUSTER_N; cjj++) {
+                    countPair(atom,
+                        cl_x,
+                        param,
+                        ci,
+                        cii,
+                        cj,
+                        cjj,
+                        offDiagonal(ci, cii, cj, cjj, half),
+                        &pc);
+                }
+            }
+#ifdef CUDA_TARGET
+            iters += iter_cp;
+            lanes += (long long)iter_cp * width;
+#elif !defined(CLUSTERPAIR_KERNEL_REF)
+            iters += MN / VECTOR_WIDTH;
+            lanes += MN;
+#endif
+            within += pc.within;
+            outside += pc.outside;
+            cpairs++;
+            cpairs_within += pc.within > 0;
+        }
     }
 
+    stats->width = width;
+    stats->calls++;
+    stats->atoms += atom->Nlocal;
+    stats->iclusters += (long long)nci * SCLUSTER_SIZE;
+    stats->list_entries += entries;
+    stats->cluster_pairs += cpairs;
+    stats->iters += iters;
+    stats->lanes += lanes;
+    stats->within += within;
+    stats->outside += outside;
+    stats->cpairs_within += cpairs_within;
+
+    // i: position, force, count; j: N positions, index; types unless single-type rule
+    const int tsize = param->lj_comb_rule != LJ_COMB_SINGLE ? sizeof(int) : 0;
+    stats->bytes += (double)atom->Nlocal * (sizeof(MD_FLOAT) * 6 + sizeof(int) + tsize) +
+                    (double)entries * (sizeof(MD_FLOAT) * CLUSTER_N * ATOM_DIM +
+                                          sizeof(int) + tsize * CLUSTER_N);
+
+#ifdef CUDA_TARGET
+    free(h_numneigh);
+    free(h_neighbors);
+    free(h_imask);
+    free(h_cl_x);
 #endif
+    stats->time += getTimeStamp() - S;
 }

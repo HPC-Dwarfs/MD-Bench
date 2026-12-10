@@ -47,6 +47,7 @@
 extern "C" {
 #endif
 extern void cuda_assert(const char* msg, error_t err);
+extern int deviceWarpSize(void);
 #endif
 
 extern void GPUfree(void*);

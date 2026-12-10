@@ -109,8 +109,11 @@ into `DEFINES` and the binary tag:
 - `ENABLE_OPENMP`: Enable OpenMP parallelization (`-omp` in the binary name)
 - `USE_REFERENCE_KERNEL`: cluster-pair C reference kernel (`CP-ref`); the verlet-list
   scheme does not use it
-- `COMPUTE_STATS`: kernel statistics; the C kernels also count the pairs inside/outside of
-  the cut-off
+- `COMPUTE_STATS`: kernel statistics. The kernels have no counters: `computeStats()`
+  (`src/*/stats.c`, called after each force call, its time excluded from the timers)
+  replays the selected kernel's work on its lists (the entries it visits, M x N lanes per
+  cluster pair, TPA lanes and warps on the GPU, compress/EAM passes), output and MPI sums
+  in `src/common/kernel_stats.c`; a new kernel needs its work model there
 - Former build options that are runtime options now: `LJ_COMB_RULE` -> `--lj-comb`,
   `ACCURATE_RECIPROCAL` -> `--accurate-recip`, `KERNEL_PREFETCH=false` -> `--no-prefetch`,
   `SORT_ATOMS` -> `--sort-every <n>`, `USE_SIMD_KERNEL`/`SIMD_COMPRESS` -> `--force-simd`,

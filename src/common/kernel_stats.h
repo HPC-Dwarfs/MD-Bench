@@ -1,0 +1,57 @@
+/*
+ * Copyright (C)  NHR@FAU, University Erlangen-Nuremberg.
+ * All rights reserved. This file is part of MD-Bench.
+ * Use of this source code is governed by a LGPL-3.0
+ * license that can be found in the LICENSE file.
+ */
+#include <parameter.h>
+
+#ifndef __KERNEL_STATS_H_
+#define __KERNEL_STATS_H_
+
+// Kernel statistics (COMPUTE_STATS), filled by computeStats() outside of the kernels
+typedef struct {
+    long long calls;         // force calls the statistics were collected for
+    long long atoms;         // local atoms, summed over the calls
+    long long iclusters;     // local i-clusters (cluster pairs), summed over the calls
+    long long list_entries;  // list entries visited (j-atoms or j-clusters)
+    long long cluster_pairs; // i-cluster/j-cluster pairs computed (cluster pairs)
+    long long iters;         // SIMD iterations, warp iterations on the GPU (all passes)
+    long long lanes;         // lanes of these iterations (iters * width)
+    long long within;        // lanes with an atom pair inside the cut-off (one pass)
+    long long outside;       // lanes with an atom pair outside the cut-off (one pass)
+    long long cpairs_within; // cluster pairs with an atom pair inside the cut-off
+    long long force_iters;   // iterations of the force pass (verlet-list compress)
+    double bytes;            // useful data volume read by the kernel
+    double time;             // time spent in computeStats()
+    int width;               // lanes per iteration
+    int passes;              // passes of the kernel over the lists (EAM: 2)
+    char model[192];         // how the kernel's work is counted
+} Stats;
+
+// The instruction set the build targets, what auto-vectorized code is assumed to use
+#if defined(__ISA_AVX512__)
+#define STATS_ISA_NAME "AVX512"
+#elif defined(__ISA_AVX2__)
+#define STATS_ISA_NAME "AVX2"
+#elif defined(__ISA_AVX_FMA__)
+#define STATS_ISA_NAME "AVX+FMA"
+#elif defined(__ISA_AVX__)
+#define STATS_ISA_NAME "AVX"
+#elif defined(__ISA_SSE__)
+#define STATS_ISA_NAME "SSE"
+#elif defined(__ISA_SVE2__)
+#define STATS_ISA_NAME "SVE2"
+#elif defined(__ISA_SVE__)
+#define STATS_ISA_NAME "SVE"
+#elif defined(__ISA_NEON__)
+#define STATS_ISA_NAME "NEON"
+#else
+#define STATS_ISA_NAME "scalar"
+#endif
+#define STATS_LANES(n) ((n) == 1 ? "lane" : "lanes")
+
+void initStats(Stats* s);
+void displayStatistics(Parameter* param, Stats* stats, double* timer);
+
+#endif

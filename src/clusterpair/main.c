@@ -394,6 +394,9 @@ int main(int argc, char** argv)
     barrierComm();
     timer[TOTAL]             = getTimeStamp();
     timer[FORCE]             = computeForce(&param, &atom, &neighbor, &stats);
+#ifdef COMPUTE_STATS
+    computeStats(&param, &atom, &neighbor, &stats);
+#endif
     timer[NEIGH]             = 0.0;
     timer[FORWARD]           = 0.0;
     timer[UPDATE]            = 0.0;
@@ -487,6 +490,9 @@ int main(int argc, char** argv)
         traceAddresses(&param, &atom, &neighbor, n + 1);
 #endif
         timer[FORCE] += computeForce(&param, &atom, &neighbor, &stats);
+#ifdef COMPUTE_STATS
+        computeStats(&param, &atom, &neighbor, &stats);
+#endif
         timer[REVERSE] += reverse(&comm, &atom, &param);
         {
             double integrateStart = getTimeStamp();
@@ -522,6 +528,10 @@ int main(int argc, char** argv)
 #endif
     barrierComm();
     timer[TOTAL] = getTimeStamp() - timer[TOTAL];
+#ifdef COMPUTE_STATS
+    // The statistics are collected outside of the timed regions
+    timer[TOTAL] -= stats.time;
+#endif
     updateAtoms(&comm, &atom, &param);
     computeThermo(-1, &param, &atom);
     // TODO: xtc file
@@ -690,7 +700,7 @@ int main(int argc, char** argv)
     }
 
 #ifdef COMPUTE_STATS
-    displayStatistics(&atom, &param, &stats, timer);
+    displayStatistics(&param, &stats, timer);
 #endif
 
     endComm(&comm);
