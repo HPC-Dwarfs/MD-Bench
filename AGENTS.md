@@ -113,7 +113,8 @@ into `DEFINES` and the binary tag:
   (`src/*/stats.c`, called after each force call, its time excluded from the timers)
   replays the selected kernel's work on its lists (the entries it visits, M x N lanes per
   cluster pair, TPA lanes and warps on the GPU, compress/EAM passes), output and MPI sums
-  in `src/common/kernel_stats.c`; a new kernel needs its work model there. After each list
+  in `src/common/kernel_stats.c`; a new kernel needs its work model there, and its data per
+  list entry and per i in `describeData()` (the data volume is computed from it). After each list
   build (`rebuilt` argument) `computeReuse()` measures the overlap of consecutive lists: for
   each j entry the i distance to the last list holding the same j (1 = previous i)
 - Former build options that are runtime options now: `LJ_COMB_RULE` -> `--lj-comb`,

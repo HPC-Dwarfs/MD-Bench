@@ -40,6 +40,54 @@ static void sampleReuse(const Atom* atom,
     free(items);
 }
 
+#define ADD_J(name, bytes)                                                               \
+    statsAddData(s->entry_data, sizeof(s->entry_data), &s->entry_bytes, name, bytes)
+#define ADD_I(name, bytes)                                                               \
+    statsAddData(s->row_data, sizeof(s->row_data), &s->row_bytes, name, bytes)
+
+// The data the kernels load and store per list entry and per i atom (all passes)
+static void describeData(
+    const Parameter* param, const Atom* atom, const Neighbor* neighbor, Stats* s)
+{
+    const double F   = sizeof(MD_FLOAT);
+    const int I      = sizeof(int);
+    const int half   = neighbor->half_neigh;
+    const int matrix = param->lj_comb_rule == LJ_COMB_MATRIX;
+    const int geom   = param->lj_comb_rule == LJ_COMB_GEOM;
+    const int coul   = COULOMB_RULE != COULOMB_NONE;
+    const int excl   = atom->molsize > 1;
+    s->entry_bytes = s->row_bytes = 0.0;
+    s->entry_data[0] = s->row_data[0] = '\0';
+    snprintf(s->entry_kind, sizeof(s->entry_kind), "j-atom");
+
+    if (param->force_field == FF_EAM) {
+        // Density pass: index, positions, types; force pass: the same and fp
+        ADD_J("index", 2 * I);
+        ADD_J("positions", 2 * 3 * F);
+        ADD_J("types", 2 * I);
+        ADD_J("fp", F);
+        ADD_I("positions", 2 * 3 * F);
+        ADD_I("types", 2 * I);
+        ADD_I("rho, fp", 2 * F);
+    } else {
+        ADD_J("index", I);
+        ADD_J("positions", 3 * F);
+        ADD_J("types", matrix ? I : 0);
+        ADD_J("LJ parameters", geom ? 2 * F : 0);
+        ADD_J("charges", coul ? F : 0);
+        ADD_J("molecule ids", excl ? I : 0);
+        ADD_I("positions", 3 * F);
+        ADD_I("types", matrix ? I : 0);
+        ADD_I("LJ parameters", geom ? 2 * F : 0);
+        ADD_I("charges", coul ? F : 0);
+        ADD_I("molecule ids", excl ? I : 0);
+    }
+    // Half lists update the j forces: a load and a store
+    ADD_J("forces (load+store)", half ? 2 * 3 * F : 0);
+    ADD_I(half ? "forces (load+store)" : "forces (store)", (half ? 2 : 1) * 3 * F);
+    ADD_I("count", I);
+}
+
 // Replays one force call: G atoms x T lanes per iteration (CPU: 1 x SIMD width)
 void computeStats(
     Parameter* param, Atom* atom, Neighbor* neighbor, Stats* stats, int rebuilt)
@@ -184,11 +232,9 @@ void computeStats(
             stats->force_iters += force_iters;
         }
 
-        // i: position, force, count; j: position, index; types unless single-type rule
-        const int tsize = param->lj_comb_rule != LJ_COMB_SINGLE ? sizeof(int) : 0;
-        const double bytes_i = sizeof(MD_FLOAT) * 6 + sizeof(int) + tsize;
-        const double bytes_j = sizeof(MD_FLOAT) * 3 + sizeof(int) + tsize;
-        stats->bytes += passes * ((double)nlocal * bytes_i + (double)entries * bytes_j);
+        describeData(param, atom, neighbor, stats);
+        stats->bytes += (double)nlocal * stats->row_bytes +
+                        (double)entries * stats->entry_bytes;
         if (rebuilt) {
             sampleReuse(atom, neighbor, numneigh, stats);
         }

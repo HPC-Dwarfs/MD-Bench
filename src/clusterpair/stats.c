@@ -123,6 +123,50 @@ static void sampleReuse(const Atom* atom,
     free(items);
 }
 
+#define ADD_J(name, bytes)                                                               \
+    statsAddData(s->entry_data, sizeof(s->entry_data), &s->entry_bytes, name, bytes)
+#define ADD_I(name, bytes)                                                               \
+    statsAddData(s->row_data, sizeof(s->row_data), &s->row_bytes, name, bytes)
+
+// The data the kernels load and store per list entry (j-cluster) and per i-cluster
+static void describeData(
+    const Parameter* param, const Atom* atom, const Neighbor* neighbor, Stats* s)
+{
+    const double F   = sizeof(MD_FLOAT);
+    const int I      = sizeof(int);
+    const int N      = CLUSTER_N, M = CLUSTER_M;
+    const int half   = neighbor->half_neigh;
+    const int matrix = param->lj_comb_rule == LJ_COMB_MATRIX;
+    const int geom   = param->lj_comb_rule == LJ_COMB_GEOM;
+    const int coul   = COULOMB_RULE != COULOMB_NONE;
+    const int excl   = atom->molsize > 1;
+    s->entry_bytes = s->row_bytes = 0.0;
+    s->entry_data[0] = s->row_data[0] = '\0';
+    snprintf(s->entry_kind, sizeof(s->entry_kind), "j-cluster of %d atoms", N);
+
+    ADD_J("index", I);
+#ifdef CUDA_TARGET
+    ADD_J("interaction mask", param->super_clustering ? I : 0);
+#endif
+    ADD_J("positions", N * ATOM_DIM * F);
+    ADD_J("atom ids", N * I);
+    ADD_J("types", matrix ? N * I : 0);
+    ADD_J("LJ parameters", geom ? N * 2 * F : 0);
+    ADD_J("charges", coul ? N * F : 0);
+    ADD_J("molecule ids", excl ? N * I : 0);
+    // Half lists update the j forces: a load and a store
+    ADD_J("forces (load+store)", half ? N * 2 * 3 * F : 0);
+
+    ADD_I("positions", M * ATOM_DIM * F);
+    ADD_I("atom ids", M * I);
+    ADD_I("types", matrix ? M * I : 0);
+    ADD_I("LJ parameters", geom ? M * 2 * F : 0);
+    ADD_I("charges", coul ? M * F : 0);
+    ADD_I("molecule ids", excl ? M * I : 0);
+    ADD_I(half ? "forces (load+store)" : "forces (store)", M * (half ? 2 : 1) * 3 * F);
+    ADD_I("count", I);
+}
+
 // Replays one force call: the entries the kernel visits and its M x N lanes per pair
 void computeStats(
     Parameter* param, Atom* atom, Neighbor* neighbor, Stats* stats, int rebuilt)
@@ -324,11 +368,9 @@ void computeStats(
     stats->outside += outside;
     stats->cpairs_within += cpairs_within;
 
-    // i: position, force, count; j: N positions, index; types unless single-type rule
-    const int tsize = param->lj_comb_rule != LJ_COMB_SINGLE ? sizeof(int) : 0;
-    stats->bytes += (double)atom->Nlocal * (sizeof(MD_FLOAT) * 6 + sizeof(int) + tsize) +
-                    (double)entries * (sizeof(MD_FLOAT) * CLUSTER_N * ATOM_DIM +
-                                          sizeof(int) + tsize * CLUSTER_N);
+    describeData(param, atom, neighbor, stats);
+    stats->bytes += (double)nci * SCLUSTER_SIZE * stats->row_bytes +
+                    (double)entries * stats->entry_bytes;
     if (rebuilt) {
         sampleReuse(atom, &nb, numneigh, stats);
     }

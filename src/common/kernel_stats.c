@@ -28,6 +28,60 @@ static double pct(long long part, long long total)
     return total > 0 ? 100.0 * (double)part / (double)total : 0.0;
 }
 
+// Appends a data item ("name bytes") to desc and its bytes to total, if any
+void statsAddData(char* desc, size_t n, double* total, const char* name, double bytes)
+{
+    if (bytes <= 0) {
+        return;
+    }
+    const size_t len = strlen(desc);
+    snprintf(desc + len, n - len, "%s%s %g", len > 0 ? ", " : "", name, bytes);
+    *total += bytes;
+}
+
+static const char* fmtBytes(char* out, size_t n, double bytes)
+{
+    if (bytes < 1024.0) {
+        snprintf(out, n, "%.0f B", bytes);
+    } else if (bytes < 1024.0 * 1024.0) {
+        snprintf(out, n, "%.2f KiB", bytes / 1024.0);
+    } else {
+        snprintf(out, n, "%.2f MiB", bytes / (1024.0 * 1024.0));
+    }
+    return out;
+}
+
+// Data per list entry, per i row and per atom, loaded and stored per force call
+static void displayData(
+    const Stats* stats, long long atoms, long long rows, long long entries)
+{
+    char a[32], b[32], c[32];
+    const double per_row  = rows > 0 ? (double)entries / rows : 0.0;
+    const double per_atom = atoms > 0 ? (double)entries / atoms : 0.0;
+    const double row_atom = atoms > 0 ? (double)rows / atoms : 0.0;
+    printf("\tData per list entry (%s): %g B (%s)\n",
+        stats->entry_kind,
+        stats->entry_bytes,
+        stats->entry_data);
+    printf("\ti data per %s: %g B (%s)\n",
+        rows != atoms ? "i-cluster" : "atom",
+        stats->row_bytes,
+        stats->row_data);
+    if (rows != atoms) {
+        printf("\tData per i-cluster: %s (%.4f entries x %g B, i data %g B)\n",
+            fmtBytes(a, sizeof(a), per_row * stats->entry_bytes + stats->row_bytes),
+            per_row,
+            stats->entry_bytes,
+            stats->row_bytes);
+    }
+    printf("\tData per atom: %s (list entries %s, i data %s)\n",
+        fmtBytes(a,
+            sizeof(a),
+            per_atom * stats->entry_bytes + row_atom * stats->row_bytes),
+        fmtBytes(b, sizeof(b), per_atom * stats->entry_bytes),
+        fmtBytes(c, sizeof(c), row_atom * stats->row_bytes));
+}
+
 static inline int ceilLog2(long long d)
 {
     return d <= 1 ? 0 : 64 - __builtin_clzll((unsigned long long)(d - 1));
@@ -170,7 +224,11 @@ void displayStatistics(Parameter* param, Stats* stats, double* timer)
             force_iters,
             pct(within, force_iters * stats->width));
     }
-    printf("\tUseful read data volume for force computation: %.2fGB\n", bytes * 1e-9);
+    if (stats->entry_bytes > 0) {
+        displayData(stats, atoms, iclusters > 0 ? iclusters : atoms, entries);
+    }
+    printf("\tUseful data volume for force computation (loads and stores): %.2fGB\n",
+        bytes * 1e-9);
     if (iters > 0) {
         printf("\tCycles/SIMD iteration: %.4f\n",
             timer[FORCE] * param->proc_freq * 1e9 / iters);

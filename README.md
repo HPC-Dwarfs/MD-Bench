@@ -152,7 +152,8 @@ Must be set explicitly; common values: `gfx90a` (MI250X), `gfx940` (MI300A),
 - `COMPUTE_STATS`: Compute and print kernel statistics. After every force call,
 `computeStats()` replays the work of the selected kernel on its neighbor lists, outside of
 the timed kernel (its time is excluded from the timers): SIMD (GPU: warp) iterations,
-lanes inside/outside of the cut-off or masked, cluster pairs and the useful data volume.
+lanes inside/outside of the cut-off or masked, cluster pairs, the data loaded and stored
+per list entry, per i (atom or i-cluster) and per atom, and the useful data volume.
 Auto-vectorized kernels are assumed to use the SIMD width of the build's ISA. After every
 neighbor list build it also reports the overlap of consecutive neighbor lists: the share and
 average number of j entries also in the previous atom's (i-cluster's) list, the cumulative

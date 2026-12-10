@@ -38,6 +38,11 @@ typedef struct {
     int width;               // lanes per iteration
     int passes;              // passes of the kernel over the lists (EAM: 2)
     char model[192];         // how the kernel's work is counted
+    double entry_bytes;      // data loaded/stored per list entry (all passes)
+    double row_bytes;        // data loaded/stored per i row (atom or i-cluster)
+    char entry_kind[32];     // what a list entry is (j-atom, j-cluster)
+    char entry_data[192];    // the data items of a list entry, in bytes
+    char row_data[192];      // the data items of an i row, in bytes
     ReuseStats reuse;        // neighbor list overlap across consecutive i
 } Stats;
 
@@ -64,6 +69,7 @@ typedef struct {
 #define STATS_LANES(n) ((n) == 1 ? "lane" : "lanes")
 
 void initStats(Stats* s);
+void statsAddData(char* desc, size_t n, double* total, const char* name, double bytes);
 void computeReuse(ReuseStats* r, int nrows, const long long* rowptr, const int* items);
 void displayStatistics(Parameter* param, Stats* stats, double* timer);
 
