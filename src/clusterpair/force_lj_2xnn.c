@@ -341,11 +341,6 @@ MD_ALWAYS_INLINE void iCluster2xnn(Parameter* param,
         reduceEnergies(NROWS, &s.e, half ? 1.0 : 0.5, ec, elj);
         if (half) reduceEnergies(NROWS, &s.e_half, 0.5, ec, elj);
     }
-
-    addStat(stats->calculated_forces, 1);
-    addStat(stats->num_neighs, l.n);
-    addStat(stats->force_iters,
-        half ? (long long int)((double)l.n * CLUSTER_M / CLUSTER_N) : (long long int)l.n);
 }
 
 // Picks the copy of iCluster2xnn() for the energy flag and the half-LJ rows of ci
@@ -418,6 +413,83 @@ double VARIANT_NAME(computeForceLJ2xnnHalfNeigh)(
     double E = getTimeStamp();
     DEBUG_MESSAGE("computeForceLJ_2xnn end\n");
     return E - S;
+}
+
+/* One i-cluster of the full-list kernel, see iClusterHalf2xnn() */
+MD_ALWAYS_INLINE void iClusterFull2xnn(Atom* atom,
+    Neighbor* neighbor,
+    Stats* stats,
+    const PairConstants* pc,
+    const int ci,
+    const int nrlj,
+    const int energy,
+    double* ec,
+    double* elj)
+{
+    const int nbM                    = atom->Nclusters_local;
+    const int numneighs              = neighbor->numneigh_inner[ci];
+    const int numneighs_masked       = neighbor->numneigh_masked[ci];
+    const int numneighs_inner_masked = neighbor->numneigh_inner_masked[ci];
+    const int unmasked_inner_end     = numneighs_masked +
+                                   (numneighs - numneighs_inner_masked);
+    MD_FLOAT* ci_f = &atom->cl_f[CI_VECTOR3_BASE_INDEX(ci)];
+
+    const IRows ir = load2xnnIRows(atom, ci, pc);
+    Rows fx        = rowsZero();
+    Rows fy        = rowsZero();
+    Rows fz        = rowsZero();
+    RowEnergies e  = rowEnergiesZero();
+
+    for (int k = 0; k < numneighs_inner_masked; k++) {
+        prefetchAhead(atom,
+            neighbor,
+            ci,
+            nbM,
+            k,
+            numneighs,
+            numneighs_masked,
+            numneighs_inner_masked,
+            NULL);
+        const int cj        = neighs(neighbor->neighbors, ci, k, nbM, neighbor);
+        const JData jd      = load2xnnJData(atom, cj);
+        const RowMasks diag = load2xnnDiagMasks(atom->masks_2xnn_fn, ci, cj);
+        const PairForces p  = pairForces((CLUSTER_M / 2),
+            nrlj,
+            energy,
+            &ir,
+            &jd,
+            &diag,
+            KERNEL_EXCL,
+            pc,
+            atom);
+
+        accumulateForces((CLUSTER_M / 2), &fx, &fy, &fz, &p);
+        if (energy) accumulateEnergies((CLUSTER_M / 2), &e, &p);
+    }
+
+    for (int k = numneighs_masked; k < unmasked_inner_end; k++) {
+        prefetchAhead(atom,
+            neighbor,
+            ci,
+            nbM,
+            k - numneighs_masked + numneighs_inner_masked,
+            numneighs,
+            numneighs_masked,
+            numneighs_inner_masked,
+            NULL);
+        const int cj   = neighs(neighbor->neighbors, ci, k, nbM, neighbor);
+        const JData jd = load2xnnJData(atom, cj);
+        const PairForces p =
+            pairForces((CLUSTER_M / 2), nrlj, energy, &ir, &jd, NULL, 0, pc, atom);
+
+        accumulateForces((CLUSTER_M / 2), &fx, &fy, &fz, &p);
+        if (energy) accumulateEnergies((CLUSTER_M / 2), &e, &p);
+    }
+
+    incrementIForces(ci_f, &fx, &fy, &fz);
+    // A full list has every pair twice
+    if (energy) reduceEnergies((CLUSTER_M / 2), &e, 0.5, ec, elj);
+
 }
 
 double VARIANT_NAME(computeForceLJ2xnnFullNeigh)(

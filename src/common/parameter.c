@@ -704,7 +704,7 @@ void printParameter(Parameter* param)
     {
         omp_get_schedule(&schedKind, &chunkSize);
 
-        switch (schedKind) {
+        switch ((omp_sched_t)((int)schedKind & ~(int)omp_sched_monotonic)) {
         case omp_sched_static:
             strcpy(schedType, "static");
             break;
