@@ -124,7 +124,7 @@ static void sampleReuse(const Atom* atom,
         row_item[ci] = get_ncj_from_nci(ci);
     }
     computeReuse(&stats->reuse, nci, rowptr, items, row_item, get_ncj_from_nci(nci));
-    computeBalance(&stats->balance, nci, rowptr);
+    computeBalance(&stats->balance, nci, rowptr, 1);
     free(row_item);
     stats->reuse.locals += atom->Nlocal;
     stats->reuse.ghosts += atom->Nghost;
@@ -421,7 +421,7 @@ void computeStats(
     const double list_entry = sizeof(int);
 #endif
     stats->res_local += (double)nci * SCLUSTER_SIZE * CLUSTER_M * stats->atom_bytes;
-    stats->res_ghost += (double)atom->Nclusters_ghost * CLUSTER_M * stats->ghost_bytes;
+    stats->res_ghost += (double)atom->Nclusters_ghost * CLUSTER_N * stats->ghost_bytes;
     stats->res_list += (double)entries * list_entry + (double)nci * counts * sizeof(int);
     stats->flops_exec += (double)lanes * stats->flops_pair;
     stats->flops_useful += (double)within * stats->flops_pair;

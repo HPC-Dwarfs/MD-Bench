@@ -16,7 +16,8 @@
 #include <timing.h>
 
 // The j list of each atom in visit order, for the neighbor overlap of consecutive atoms
-static void sampleReuse(const Atom* atom,
+static void sampleReuse(const Parameter* param,
+    const Atom* atom,
     const Neighbor* neighbor,
     const int* numneigh,
     Stats* stats)
@@ -36,7 +37,8 @@ static void sampleReuse(const Atom* atom,
     }
 
     computeReuse(&stats->reuse, nlocal, rowptr, items, NULL, nlocal);
-    computeBalance(&stats->balance, nlocal, rowptr);
+    // The EAM loops use the default schedule, the others schedule(runtime)
+    computeBalance(&stats->balance, nlocal, rowptr, param->force_field != FF_EAM);
     stats->reuse.locals += nlocal;
     stats->reuse.ghosts += atom->Nghost;
     free(rowptr);
@@ -254,8 +256,10 @@ void computeStats(
         stats->calls++;
         stats->atoms += nlocal;
         stats->list_entries += entries;
-        stats->iters += passes * iters;
-        stats->lanes += passes * iters * width;
+        // The compressed force pass is a second SIMD loop over the pairs within cut-off
+        stats->iters += passes * iters + (compress ? force_iters : 0);
+        stats->lanes += passes * iters * width +
+                        (compress ? force_iters * VECTOR_WIDTH : 0);
         stats->within += within;
         stats->outside += outside;
         if (compress) {
@@ -273,11 +277,13 @@ void computeStats(
         // Every lane computes the distance, the force only the lanes of the force pass
         const double flane = compress ? (double)force_iters * VECTOR_WIDTH
                                       : (double)iters * width;
+        // The compressed force pass recomputes rsq from the deltas (2 FMA, 1 mul)
+        const int frsq = compress && stats->flops_pair > 0 ? 5 : 0;
         stats->flops_exec += (double)iters * width * stats->flops_dist +
-                             flane * (stats->flops_pair - stats->flops_dist);
+                             flane * (stats->flops_pair - stats->flops_dist + frsq);
         stats->flops_useful += (double)within * stats->flops_pair;
         if (rebuilt) {
-            sampleReuse(atom, neighbor, numneigh, stats);
+            sampleReuse(param, atom, neighbor, numneigh, stats);
         }
     }
 

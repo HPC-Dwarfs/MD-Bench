@@ -112,13 +112,20 @@ void computeReuse(ReuseStats* r,
     for (long long k = 0; k < rowptr[nrows]; k++) {
         nitems = items[k] >= nitems ? items[k] + 1 : nitems;
     }
-    int* last_row = (int*)malloc((size_t)(nitems > 0 ? nitems : 1) * sizeof(int));
-    for (int j = 0; j < nitems; j++) last_row[j] = -1;
+    // Last row with j, and the last row before it (for j repeated in the same row)
+    const size_t nalloc = (size_t)(nitems > 0 ? nitems : 1);
+    int* last_row       = (int*)malloc(nalloc * sizeof(int));
+    int* prev_row       = (int*)malloc(nalloc * sizeof(int));
+    for (int j = 0; j < nitems; j++) {
+        last_row[j] = -1;
+        prev_row[j] = -1;
+    }
 
     for (int i = 0; i < nrows; i++) {
         for (long long k = rowptr[i]; k < rowptr[i + 1]; k++) {
-            const int j = items[k];
-            const int p = last_row[j];
+            const int j      = items[k];
+            const int repeat = last_row[j] == i;
+            const int p      = repeat ? prev_row[j] : last_row[j];
             r->ghost_refs += j >= ghost_start;
             // Index distance to i (in the j index space) and runs of consecutive j
             const long long base = row_item != NULL ? row_item[i] : i;
@@ -127,7 +134,7 @@ void computeReuse(ReuseStats* r,
             r->idist[bi < REUSE_IBINS ? bi : REUSE_IBINS - 1]++;
             r->consec += k > rowptr[i] && j == items[k - 1] + 1;
             // j is new in the windows [s, s + d) with p < s <= i that fit in the rows
-            for (int b = 0; b < REUSE_WBINS; b++) {
+            for (int b = 0; b < REUSE_WBINS && !repeat; b++) {
                 const int d  = 1 << b;
                 const int lo = MAX3(p + 1, i - d + 1, 0);
                 const int hi = i < nrows - d ? i : nrows - d;
@@ -136,10 +143,13 @@ void computeReuse(ReuseStats* r,
             if (p < 0) {
                 r->first++;
             } else {
-                const int b = ceilLog2(i - last_row[j]);
+                const int b = ceilLog2(i - p);
                 r->dist[b < REUSE_DBINS ? b : REUSE_DBINS - 1]++;
             }
-            last_row[j] = i;
+            if (!repeat) {
+                prev_row[j] = last_row[j];
+                last_row[j] = i;
+            }
         }
     }
     for (int b = 0; b < REUSE_WBINS; b++) {
@@ -149,15 +159,19 @@ void computeReuse(ReuseStats* r,
     r->rows += nrows;
     r->refs += rowptr[nrows];
     free(last_row);
+    free(prev_row);
 }
 
 // Rows and list entries per thread of a static schedule (chunk 0: one block per thread)
-void computeBalance(BalanceStats* b, int nrows, const long long* rowptr)
+void computeBalance(BalanceStats* b, int nrows, const long long* rowptr, int runtime)
 {
 #if defined(_OPENMP) && !defined(CUDA_TARGET)
-    omp_sched_t kind;
-    int chunk;
-    omp_get_schedule(&kind, &chunk);
+    // Kernels without schedule(runtime) get the default schedule, static in libgomp/LLVM
+    omp_sched_t kind = omp_sched_static;
+    int chunk        = 0;
+    if (runtime) {
+        omp_get_schedule(&kind, &chunk);
+    }
     const int nt = omp_get_max_threads();
     b->threads   = nt;
     b->chunk     = 0;
@@ -208,6 +222,7 @@ void computeBalance(BalanceStats* b, int nrows, const long long* rowptr)
     (void)b;
     (void)nrows;
     (void)rowptr;
+    (void)runtime;
 #endif
 }
 
@@ -396,7 +411,6 @@ static void displayLocality(const ReuseStats* r, int clusters, double pos_stride
 void displayStatistics(Parameter* param, Stats* stats, double* timer)
 {
 #ifdef COMPUTE_STATS
-    int me = 0;
     long long c[11] = { stats->calls,
         stats->atoms,
         stats->iclusters,
@@ -423,26 +437,21 @@ void displayStatistics(Parameter* param, Stats* stats, double* timer)
     ReuseStats reuse = stats->reuse;
 
 #ifdef _MPI
+    int me = 0;
     long long csum[11];
     double bytes_sum, store_sum, time_max;
     MPI_Comm_rank(MPI_COMM_WORLD, &me);
     MPI_Comm_size(MPI_COMM_WORLD, &nranks);
     MPI_Reduce(c, csum, 11, MPI_LONG_LONG_INT, MPI_SUM, 0, MPI_COMM_WORLD);
-    csum[0] /= nranks; // every rank does the same force calls
     MPI_Reduce(&bytes, &bytes_sum, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
     MPI_Reduce(&store, &store_sum, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
     MPI_Reduce(&time, &time_max, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
-    double res_sum[3];
+    double res_sum[3], flops_sum[2];
     MPI_Reduce(res, res_sum, 3, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
-    memcpy(res, res_sum, sizeof(res));
-    double flops_sum[2];
     MPI_Reduce(flops, flops_sum, 2, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
-    memcpy(flops, flops_sum, sizeof(flops));
     MPI_Reduce(rank_val, rank_min, 2, MPI_DOUBLE, MPI_MIN, 0, MPI_COMM_WORLD);
     MPI_Reduce(rank_val, rank_max, 2, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
     MPI_Reduce(rank_val, rank_avg, 2, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
-    rank_avg[0] /= nranks;
-    rank_avg[1] /= nranks;
     // OpenMP balance over the ranks: lowest minimum, highest maximum, mean average
     double bmin[2] = { bal.rows_min, bal.ent_min };
     double bmax[2] = { bal.rows_max, bal.ent_max };
@@ -450,30 +459,36 @@ void displayStatistics(Parameter* param, Stats* stats, double* timer)
     MPI_Reduce(bmin, rmin, 2, MPI_DOUBLE, MPI_MIN, 0, MPI_COMM_WORLD);
     MPI_Reduce(bmax, rmax, 2, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
     MPI_Reduce(bavg, ravg, 2, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    const int nr = (int)(sizeof(ReuseStats) / sizeof(long long));
+    MPI_Reduce(&stats->reuse, &reuse, nr, MPI_LONG_LONG_INT, MPI_SUM, 0, MPI_COMM_WORLD);
+
+    // The receive buffers are only defined on the root
+    if (me != 0) {
+        return;
+    }
+    csum[0] /= nranks; // every rank does the same force calls
+    memcpy(c, csum, sizeof(c));
+    memcpy(res, res_sum, sizeof(res));
+    memcpy(flops, flops_sum, sizeof(flops));
+    rank_avg[0] /= nranks;
+    rank_avg[1] /= nranks;
     bal.rows_min = rmin[0];
     bal.ent_min  = rmin[1];
     bal.rows_max = rmax[0];
     bal.ent_max  = rmax[1];
     bal.rows_avg = ravg[0] / nranks;
     bal.ent_avg  = ravg[1] / nranks;
-    memcpy(c, csum, sizeof(c));
-    const int nr = (int)(sizeof(ReuseStats) / sizeof(long long));
-    MPI_Reduce(&stats->reuse, &reuse, nr, MPI_LONG_LONG_INT, MPI_SUM, 0, MPI_COMM_WORLD);
     reuse.samples /= nranks;
     bytes = bytes_sum;
     store = store_sum;
     time  = time_max;
 #endif
 
-    if (me != 0) {
-        return;
-    }
-
     const long long atoms = c[1], iclusters = c[2], entries = c[3], cpairs = c[4];
     const long long iters = c[5], lanes = c[6], within = c[7], outside = c[8];
     const long long cpairs_within = c[9], force_iters = c[10];
-    // Lanes of one pass over the lists
-    const long long lanes_pass = lanes / stats->passes;
+    // Lanes of one pass over the lists (without the compressed force pass)
+    const long long lanes_pass = (lanes - force_iters * stats->width) / stats->passes;
     const long long masked     = lanes_pass - within - outside;
     const double natoms           = atoms > 0 ? (double)atoms : 1.0;
 

@@ -115,7 +115,7 @@ void computeReuse(ReuseStats* r,
     const int* items,
     const int* row_item,
     int ghost_start);
-void computeBalance(BalanceStats* b, int nrows, const long long* rowptr);
+void computeBalance(BalanceStats* b, int nrows, const long long* rowptr, int runtime);
 int pairFlops(int cluster_simd, int geom, int half);
 void displayStatistics(Parameter* param, Stats* stats, double* timer);
 
