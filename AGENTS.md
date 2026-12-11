@@ -110,9 +110,11 @@ into `DEFINES` and the binary tag:
 - `USE_REFERENCE_KERNEL`: cluster-pair C reference kernel (`CP-ref`); the verlet-list
   scheme does not use it
 - `COMPUTE_STATS`: kernel statistics. The kernels have no counters: `computeStats()`
-  (`src/*/stats.c`, called after each force call, its time excluded from the timers)
+  (`src/*/stats.c`, called after each force call, its time excluded from the timers; with
+  MPI `statsBarrier()` brackets it and the wait before it, `force_wait`, goes to REVERSE)
   replays the selected kernel's work on its lists (the entries it visits, M x N lanes per
-  cluster pair, TPA lanes and warps on the GPU, compress/EAM passes), output and MPI sums
+  cluster pair, TPA lanes and warps on the GPU, compress/EAM passes, half-LJ rows, the
+  scalar eight-shell ghost pass via `statsAddShell()`), output and MPI sums
   in `src/common/kernel_stats.c`; a new kernel needs its work model there, and its data per
   list entry and per i in `describeData()` (the data volume is computed from it). After each list
   build (`rebuilt` argument) `computeReuse()` measures the overlap of consecutive lists: for

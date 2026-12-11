@@ -11,6 +11,7 @@
 #include <kernel_stats.h>
 #include <parameter.h>
 #include <timers.h>
+#include <timing.h>
 
 #ifdef _MPI
 #include <mpi.h>
@@ -226,6 +227,44 @@ void computeBalance(BalanceStats* b, int nrows, const long long* rowptr, int run
 #endif
 }
 
+// Waits for all ranks and returns the time it took (0 without MPI)
+double statsBarrier(void)
+{
+#ifdef _MPI
+    const double S = getTimeStamp();
+    MPI_Barrier(MPI_COMM_WORLD);
+    return getTimeStamp() - S;
+#else
+    return 0.0;
+#endif
+}
+
+// The scalar ghost-ghost pass of the eight-shell method: pairForceScalar() with j forces
+void statsAddShell(Stats* s,
+    long long rows,
+    long long entries,
+    long long pairs,
+    long long within,
+    double bytes,
+    double store,
+    double list,
+    int geom)
+{
+    s->shell_rows += rows;
+    s->shell_entries += entries;
+    s->shell_pairs += pairs;
+    s->shell_within += within;
+    s->bytes += bytes;
+    s->bytes_store += store;
+    s->res_list += list;
+    if (s->flops_pair > 0) {
+        // The scalar code computes the force only for the pairs within the cut-off
+        const int f = pairFlops(0, geom, 1);
+        s->flops_exec += (double)pairs * 8 + (double)within * (f - 8);
+        s->flops_useful += (double)within * f;
+    }
+}
+
 // Flops of one pair force from the source formula: div/rcp/rsqrt one flop, FMA two
 int pairFlops(int cluster_simd, int geom, int half)
 {
@@ -411,7 +450,7 @@ static void displayLocality(const ReuseStats* r, int clusters, double pos_stride
 void displayStatistics(Parameter* param, Stats* stats, double* timer)
 {
 #ifdef COMPUTE_STATS
-    long long c[11] = { stats->calls,
+    long long c[15] = { stats->calls,
         stats->atoms,
         stats->iclusters,
         stats->list_entries,
@@ -421,8 +460,13 @@ void displayStatistics(Parameter* param, Stats* stats, double* timer)
         stats->within,
         stats->outside,
         stats->cpairs_within,
-        stats->force_iters };
+        stats->force_iters,
+        stats->shell_rows,
+        stats->shell_entries,
+        stats->shell_pairs,
+        stats->shell_within };
     double bytes = stats->bytes, store = stats->bytes_store, time = stats->time;
+    double wait = stats->force_wait;
     double res[3] = { stats->res_local, stats->res_ghost, stats->res_list };
     double flops[2] = { stats->flops_exec, stats->flops_useful };
     BalanceStats bal = stats->balance;
@@ -438,11 +482,12 @@ void displayStatistics(Parameter* param, Stats* stats, double* timer)
 
 #ifdef _MPI
     int me = 0;
-    long long csum[11];
-    double bytes_sum, store_sum, time_max;
+    long long csum[15];
+    double bytes_sum, store_sum, time_max, wait_max;
     MPI_Comm_rank(MPI_COMM_WORLD, &me);
     MPI_Comm_size(MPI_COMM_WORLD, &nranks);
-    MPI_Reduce(c, csum, 11, MPI_LONG_LONG_INT, MPI_SUM, 0, MPI_COMM_WORLD);
+    MPI_Reduce(c, csum, 15, MPI_LONG_LONG_INT, MPI_SUM, 0, MPI_COMM_WORLD);
+    MPI_Reduce(&wait, &wait_max, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
     MPI_Reduce(&bytes, &bytes_sum, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
     MPI_Reduce(&store, &store_sum, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
     MPI_Reduce(&time, &time_max, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
@@ -482,11 +527,14 @@ void displayStatistics(Parameter* param, Stats* stats, double* timer)
     bytes = bytes_sum;
     store = store_sum;
     time  = time_max;
+    wait  = wait_max;
 #endif
 
     const long long atoms = c[1], iclusters = c[2], entries = c[3], cpairs = c[4];
     const long long iters = c[5], lanes = c[6], within = c[7], outside = c[8];
     const long long cpairs_within = c[9], force_iters = c[10];
+    const long long shell_rows = c[11], shell_entries = c[12];
+    const long long shell_pairs = c[13], shell_within = c[14];
     // Lanes of one pass over the lists (without the compressed force pass)
     const long long lanes_pass = (lanes - force_iters * stats->width) / stats->passes;
     const long long masked     = lanes_pass - within - outside;
@@ -526,6 +574,16 @@ void displayStatistics(Parameter* param, Stats* stats, double* timer)
         printf("\tForce pass SIMD iterations: %lld (%.2f%% lanes within cut-off)\n",
             force_iters,
             pct(within, force_iters * stats->width));
+    }
+    if (shell_entries > 0) {
+        printf("\tEight-shell ghost pass (scalar, in the force time, data volume and "
+               "flops, not in the counters above): %lld ghost %s, %lld list entries, "
+               "%lld pairs (%.2f%% within cut-off)\n",
+            shell_rows,
+            iclusters > 0 ? "j-clusters" : "atoms",
+            shell_entries,
+            shell_pairs,
+            pct(shell_within, shell_pairs));
     }
     if (stats->entry_bytes > 0) {
         displayData(stats, atoms, iclusters > 0 ? iclusters : atoms, entries);
@@ -567,6 +625,11 @@ void displayStatistics(Parameter* param, Stats* stats, double* timer)
         displayLocality(&reuse, iclusters > 0, stats->pos_stride);
     }
     printf("\tStatistics computation time (not in the timers): %.2fs\n", time);
+    if (nranks > 1) {
+        printf("\tMPI wait for the slowest force call before the statistics: %.2fs (max "
+               "over ranks, counted in the reverse communication time)\n",
+            wait);
+    }
 #else
     (void)param;
     (void)stats;

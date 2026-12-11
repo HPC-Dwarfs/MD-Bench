@@ -14,6 +14,7 @@
 #include <parameter.h>
 #include <stats.h>
 #include <timing.h>
+#include <util.h>
 
 // The j list of each atom in visit order, for the neighbor overlap of consecutive atoms
 static void sampleReuse(const Parameter* param,
@@ -120,10 +121,53 @@ static void describeData(
     s->flops_dist = s->flops_pair > 0 ? 8 : 0;
 }
 
+#ifndef CUDA_TARGET
+// The ghost-ghost pairs of the eight-shell method (computeForceGhostShell(), scalar)
+static void replayShell(
+    const Parameter* param, const Atom* atom, const Neighbor* neighbor, Stats* s)
+{
+    const int matrix     = param->lj_comb_rule == LJ_COMB_MATRIX;
+    const MD_FLOAT cutsq = param->cutforce * param->cutforce;
+    const int nshell     = neighbor->Nshell;
+    long long entries = 0, within = 0;
+    for (int i = 0; i < nshell; i++) {
+        const int ia        = neighbor->listshell[i];
+        const MD_FLOAT xtmp = atom_x(ia);
+        const MD_FLOAT ytmp = atom_y(ia);
+        const MD_FLOAT ztmp = atom_z(ia);
+        const int tbase_i   = matrix ? atom->type[ia] * atom->ntypes : 0;
+        for (int k = 0; k < neighbor->numNeighShell[i]; k++) {
+            const int j = neighshell(neighbor->neighshell, i, k, neighbor->maxneighs);
+            const MD_FLOAT delx = xtmp - atom_x(j);
+            const MD_FLOAT dely = ytmp - atom_y(j);
+            const MD_FLOAT delz = ztmp - atom_z(j);
+            const MD_FLOAT rsq  = delx * delx + dely * dely + delz * delz;
+            const MD_FLOAT cut  = matrix ? atom->cutforcesq[tbase_i + atom->type[j]]
+                                         : cutsq;
+            within += rsq < cut;
+        }
+        entries += neighbor->numNeighShell[i];
+    }
+    // Per ghost i: its index in listshell and the data of an i atom (half list)
+    const double I = sizeof(int);
+    statsAddShell(s,
+        nshell,
+        entries,
+        entries,
+        within,
+        nshell * (s->row_bytes + I) + entries * s->entry_bytes,
+        nshell * s->row_store + entries * s->entry_store,
+        (entries + 2.0 * nshell) * I,
+        param->lj_comb_rule == LJ_COMB_GEOM);
+}
+#endif
+
 // Replays one force call: G atoms x T lanes per iteration (CPU: 1 x SIMD width)
 void computeStats(
     Parameter* param, Atom* atom, Neighbor* neighbor, Stats* stats, int rebuilt)
 {
+    // With MPI all ranks start and end the statistics together (see force_wait)
+    stats->force_wait += statsBarrier();
     const double S   = getTimeStamp();
     const int nlocal = atom->Nlocal;
     const int matrix = param->lj_comb_rule == LJ_COMB_MATRIX;
@@ -282,6 +326,13 @@ void computeStats(
         stats->flops_exec += (double)iters * width * stats->flops_dist +
                              flane * (stats->flops_pair - stats->flops_dist + frsq);
         stats->flops_useful += (double)within * stats->flops_pair;
+#ifndef CUDA_TARGET
+        // Only the plain C LJ kernel (a half list) runs the eight-shell ghost pass
+        if (param->method == eightShell && param->force_field == FF_LJ &&
+            param->force_simd == SIMD_MODE_AUTOVEC) {
+            replayShell(param, atom, neighbor, stats);
+        }
+#endif
         if (rebuilt) {
             sampleReuse(param, atom, neighbor, numneigh, stats);
         }
@@ -293,5 +344,6 @@ void computeStats(
     free(h_x);
     free(h_type);
 #endif
+    statsBarrier();
     stats->time += getTimeStamp() - S;
 }

@@ -14,6 +14,7 @@
 #include <parameter.h>
 #include <stats.h>
 #include <timing.h>
+#include <util.h>
 
 #ifdef CUDA_TARGET
 // Device copies of the lists and positions (force_lj_cuda_common.cu)
@@ -204,10 +205,67 @@ static void describeData(
     s->flops_dist = s->flops_pair > 0 ? 8 : 0;
 }
 
+#ifndef CUDA_TARGET
+// The ghost-ghost pairs of the eight-shell method (computeForceGhostShell(), scalar)
+static void replayShell(
+    const Parameter* param, const Atom* atom, const Neighbor* neighbor, Stats* s)
+{
+    const int matrix     = param->lj_comb_rule == LJ_COMB_MATRIX;
+    const MD_FLOAT cutsq = param->cutforce * param->cutforce;
+    const MD_FLOAT* cl_x = atom->cl_x;
+    const int nshell     = neighbor->Nshell;
+    long long entries = 0, pairs = 0, within = 0;
+    for (int ic = 0; ic < nshell; ic++) {
+        const int cs = neighbor->listshell[ic];
+        for (int k = 0; k < neighbor->numNeighShell[ic]; k++) {
+            const int cj = neighshell(neighbor->neighshell, ic, k, neighbor->maxneighs);
+            for (int css = 0; css < CLUSTER_N; css++) {
+                const int si = ID_J(cs, css);
+                if (atom->cl_id[si] < 0) {
+                    continue;
+                }
+                for (int cjj = 0; cjj < CLUSTER_N; cjj++) {
+                    const int sj = ID_J(cj, cjj);
+                    if (atom->cl_id[sj] < 0) {
+                        continue;
+                    }
+                    const MD_FLOAT delx = cl_x[POS_X(cs, css)] - cl_x[POS_X(cj, cjj)];
+                    const MD_FLOAT dely = cl_x[POS_Y(cs, css)] - cl_x[POS_Y(cj, cjj)];
+                    const MD_FLOAT delz = cl_x[POS_Z(cs, css)] - cl_x[POS_Z(cj, cjj)];
+                    const MD_FLOAT rsq  = delx * delx + dely * dely + delz * delz;
+                    const MD_FLOAT cut  = matrix
+                                              ? atom->cutforcesq[atom->cl_t[si] *
+                                                                    atom->ntypes +
+                                                                atom->cl_t[sj]]
+                                              : cutsq;
+                    pairs++;
+                    within += rsq < cut;
+                }
+            }
+        }
+        entries += neighbor->numNeighShell[ic];
+    }
+    // A shell cluster is a j-cluster: the data of a list entry, its listshell index
+    // instead of the list index, and its count
+    const double I = sizeof(int);
+    statsAddShell(s,
+        nshell,
+        entries,
+        pairs,
+        within,
+        (nshell + entries) * s->entry_bytes + nshell * I,
+        (nshell + entries) * s->entry_store,
+        (entries + 2.0 * nshell) * I,
+        param->lj_comb_rule == LJ_COMB_GEOM);
+}
+#endif
+
 // Replays one force call: the entries the kernel visits and its M x N lanes per pair
 void computeStats(
     Parameter* param, Atom* atom, Neighbor* neighbor, Stats* stats, int rebuilt)
 {
+    // With MPI all ranks start and end the statistics together (see force_wait)
+    stats->force_wait += statsBarrier();
     const double S   = getTimeStamp();
     const int nci    = atom->Nclusters_local;
     const int half   = neighbor->half_neigh;
@@ -286,12 +344,18 @@ void computeStats(
 #endif
 
     long long entries = 0, cpairs = 0, cpairs_within = 0, iters = 0, lanes = 0;
-    long long within = 0, outside = 0;
+    long long within = 0, outside = 0, nolj_lanes = 0, nolj_within = 0;
 
-#pragma omp parallel for schedule(static)                                               \
-    reduction(+ : entries, cpairs, cpairs_within, iters, lanes, within, outside)
+#pragma omp parallel for schedule(static) reduction(+ : entries, cpairs, cpairs_within,  \
+        iters, lanes, within, outside, nolj_lanes, nolj_within)
     for (int ci = 0; ci < nci; ci++) {
         const Neighbor* neighbor = &nb;
+#if !defined(CUDA_TARGET) && !defined(CLUSTERPAIR_KERNEL_REF)
+        // Half-LJ i-clusters (-halflj): the SIMD kernels skip LJ for the second half rows
+        const int half_lj = param->half_lj && atom->iclusters[ci].half_lj;
+#else
+        const int half_lj = 0;
+#endif
 #ifdef CUDA_TARGET
         const int nvisit = numneigh[ci];
 #elif defined(CLUSTERPAIR_KERNEL_REF)
@@ -357,8 +421,9 @@ void computeStats(
                 continue;
             }
 #endif
-            PairCount pc = { 0, 0 };
+            PairCount pc = { 0, 0 }, pc_nolj = { 0, 0 };
             for (int cii = 0; cii < CLUSTER_M; cii++) {
+                PairCount* dst = half_lj && cii >= CLUSTER_M / 2 ? &pc_nolj : &pc;
 #if !defined(CUDA_TARGET) && defined(CLUSTERPAIR_KERNEL_REF)
                 // The reference kernel skips the padding i-atoms
                 if (atom->cl_id[ID_I(ci, cii)] < 0) {
@@ -376,7 +441,7 @@ void computeStats(
                         cj,
                         cjj,
                         offDiagonal(ci, cii, cj, cjj, half),
-                        &pc);
+                        dst);
                 }
             }
 #ifdef CUDA_TARGET
@@ -386,10 +451,12 @@ void computeStats(
             iters += MN / VECTOR_WIDTH;
             lanes += MN;
 #endif
-            within += pc.within;
-            outside += pc.outside;
+            within += pc.within + pc_nolj.within;
+            outside += pc.outside + pc_nolj.outside;
             cpairs++;
-            cpairs_within += pc.within > 0;
+            cpairs_within += pc.within + pc_nolj.within > 0;
+            nolj_lanes += half_lj ? MN / 2 : 0;
+            nolj_within += pc_nolj.within;
         }
     }
 
@@ -423,8 +490,18 @@ void computeStats(
     stats->res_local += (double)nci * SCLUSTER_SIZE * CLUSTER_M * stats->atom_bytes;
     stats->res_ghost += (double)atom->Nclusters_ghost * CLUSTER_N * stats->ghost_bytes;
     stats->res_list += (double)entries * list_entry + (double)nci * counts * sizeof(int);
-    stats->flops_exec += (double)lanes * stats->flops_pair;
-    stats->flops_useful += (double)within * stats->flops_pair;
+    // Half-LJ rows skip r^-6 and the LJ factor in pairForces() (2 + 3 flops)
+    const int lj_flops = stats->flops_pair > 0 ? 5 : 0;
+    stats->flops_exec += (double)lanes * stats->flops_pair -
+                         (double)nolj_lanes * lj_flops;
+    stats->flops_useful += (double)within * stats->flops_pair -
+                           (double)nolj_within * lj_flops;
+#ifndef CUDA_TARGET
+    // The CPU kernels run the eight-shell ghost pass after the i-cluster loop
+    if (param->method == eightShell && param->force_field != FF_EAM) {
+        replayShell(param, atom, neighbor, stats);
+    }
+#endif
     if (rebuilt) {
         sampleReuse(atom, &nb, numneigh, stats);
     }
@@ -435,5 +512,6 @@ void computeStats(
     free(h_imask);
     free(h_cl_x);
 #endif
+    statsBarrier();
     stats->time += getTimeStamp() - S;
 }

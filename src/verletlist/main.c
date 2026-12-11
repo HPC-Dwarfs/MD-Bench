@@ -566,6 +566,8 @@ int main(int argc, char** argv)
 #ifdef COMPUTE_STATS
     // The statistics are collected outside of the timed regions
     timer[TOTAL] -= stats.time;
+    // MPI: the wait for the slowest force call, otherwise in the communication after it
+    timer[REVERSE] += stats.force_wait;
 #endif
     computeThermo(-1, &param, &atom);
     timer[REST] = timer[TOTAL] - timer[FORCE] - timer[NEIGH] - timer[BALANCE] -

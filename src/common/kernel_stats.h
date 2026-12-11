@@ -51,9 +51,14 @@ typedef struct {
     long long outside;       // lanes with an atom pair outside the cut-off (one pass)
     long long cpairs_within; // cluster pairs with an atom pair inside the cut-off
     long long force_iters;   // iterations of the force pass (verlet-list compress)
+    long long shell_rows;    // ghost i (atoms or j-clusters) of the eight-shell pass
+    long long shell_entries; // list entries of the eight-shell pass
+    long long shell_pairs;   // atom pairs it computes (scalar, one per iteration)
+    long long shell_within;  // those inside the cut-off
     double bytes;            // useful data volume of the kernel (loads and stores)
     double bytes_store;      // the stored part of it
     double time;             // time spent in computeStats()
+    double force_wait;       // MPI wait for the slowest force call before the statistics
     int width;               // lanes per iteration
     int passes;              // passes of the kernel over the lists (EAM: 2)
     char model[192];         // how the kernel's work is counted
@@ -116,6 +121,16 @@ void computeReuse(ReuseStats* r,
     const int* row_item,
     int ghost_start);
 void computeBalance(BalanceStats* b, int nrows, const long long* rowptr, int runtime);
+double statsBarrier(void);
+void statsAddShell(Stats* s,
+    long long rows,
+    long long entries,
+    long long pairs,
+    long long within,
+    double bytes,
+    double store,
+    double list,
+    int geom);
 int pairFlops(int cluster_simd, int geom, int half);
 void displayStatistics(Parameter* param, Stats* stats, double* timer);
 
