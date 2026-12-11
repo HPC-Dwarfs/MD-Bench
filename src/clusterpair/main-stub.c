@@ -334,11 +334,24 @@ int main(int argc, const char* argv[])
         atom->Nclusters_local++;
     }
 
-    const double estim_atom_volume      = (double)(atom->Nlocal * 3 * sizeof(MD_FLOAT));
-    const double estim_neighbors_volume = (double)(atom->Nlocal * (nneighs + 2) *
-                                                   sizeof(int));
-    const double estim_volume           = (double)(atom->Nlocal * 6 * sizeof(MD_FLOAT) +
-                                         estim_neighbors_volume);
+    // Resident data of a force call: cluster arrays (padding included) and the lists
+    const int types       = param.lj_comb_rule == LJ_COMB_MATRIX;
+    const int geom        = param.lj_comb_rule == LJ_COMB_GEOM;
+    const double slots    = (double)atom->Nclusters_local * CLUSTER_M;
+    const double atom_bytes = (ATOM_DIM + 3) * sizeof(MD_FLOAT) + sizeof(int) +
+                              (types ? sizeof(int) : 0) +
+                              (geom ? 2 * sizeof(MD_FLOAT) : 0);
+#if defined(CUDA_TARGET) || defined(CLUSTERPAIR_KERNEL_REF)
+    const int counts = 1;
+#else
+    const int counts = 3; // inner, masked and inner masked counts
+#endif
+    const double entry_bytes = sizeof(int) * (param.super_clustering ? 2 : 1);
+    const double estim_atom_volume      = slots * atom_bytes;
+    const double estim_neighbors_volume = (double)atom->Nclusters_local *
+                                          ((double)nneighs * nreps * entry_bytes +
+                                              counts * sizeof(int));
+    const double estim_volume           = estim_atom_volume + estim_neighbors_volume;
 
     if (!csv) {
         printf("Kernel: %s, MxN: %dx%d, Vector width: %d\n",
@@ -354,10 +367,17 @@ int main(int argc, const char* argv[])
         printf("Number of atoms per i-cluster: %d\n", iclusters_natoms);
         printf("Number of j-cluster neighbors per i-cluster: %d\n", nneighs);
         printf("Number of times to replicate neighbor lists: %d\n", nreps);
-        printf("Estimated total data volume (kB): %.4f\n", estim_volume / 1000.0);
-        printf("Estimated atom data volume (kB): %.4f\n", estim_atom_volume / 1000.0);
-        printf("Estimated neighborlist data volume (kB): %.4f\n",
-            estim_neighbors_volume / 1000.0);
+        printf("Estimated resident data (KiB): %.4f\n", estim_volume / 1024.0);
+        printf("Estimated atom data (KiB): %.4f (%g B per atom slot: positions, forces, "
+               "atom ids%s%s)\n",
+            estim_atom_volume / 1024.0,
+            atom_bytes,
+            types ? ", types" : "",
+            geom ? ", LJ parameters" : "");
+        printf("Estimated neighbor list data (KiB): %.4f (%d entries per i-cluster, "
+               "counts)\n",
+            estim_neighbors_volume / 1024.0,
+            nneighs * nreps);
     }
 
     DEBUG_MESSAGE("Defining j-clusters...\n");
@@ -380,6 +400,9 @@ int main(int argc, const char* argv[])
 #endif
 
         T_accum += computeForce(&param, atom, &neighbor, &stats);
+#ifdef COMPUTE_STATS
+        computeStats(&param, atom, &neighbor, &stats, i == 0);
+#endif
     }
 
 #ifdef CUDA_TARGET
@@ -405,7 +428,7 @@ int main(int argc, const char* argv[])
         }
     } else {
         printf("steps,pattern,niclusters,iclusters_natoms,nneighs,nreps,total "
-               "vol.(kB),atoms vol.(kB),neigh vol.(kB),time(s),atom upds/s(M)");
+               "vol.(KiB),atoms vol.(KiB),neigh vol.(KiB),time(s),atom upds/s(M)");
         if (param.proc_freq > 0.0) {
             printf(",cy/atom,cy/neigh");
         }
@@ -418,9 +441,9 @@ int main(int argc, const char* argv[])
             iclusters_natoms,
             nneighs,
             nreps,
-            estim_volume / 1.e3,
-            estim_atom_volume / 1.e3,
-            estim_neighbors_volume / 1.e3,
+            estim_volume / 1024.0,
+            estim_atom_volume / 1024.0,
+            estim_neighbors_volume / 1024.0,
             T_accum,
             atoms_updates_per_sec / 1.e6);
 
@@ -432,7 +455,7 @@ int main(int argc, const char* argv[])
 
     double timer[NUMTIMER];
     timer[FORCE] = T_accum;
-    displayStatistics(atom, &param, &stats, timer);
+    displayStatistics(&param, &stats, timer);
     LIKWID_MARKER_CLOSE;
     return EXIT_SUCCESS;
 }

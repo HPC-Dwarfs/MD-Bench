@@ -442,7 +442,7 @@ int main(int argc, char** argv)
     timer[TOTAL]             = getTimeStamp();
     timer[FORCE]             = computeForce(&param, &atom, &neighbor, &stats);
 #ifdef COMPUTE_STATS
-    computeStats(&param, &atom, &neighbor, &stats);
+    computeStats(&param, &atom, &neighbor, &stats, 1);
 #endif
     timer[NEIGH]             = 0.0;
     timer[FORWARD]           = 0.0;
@@ -538,7 +538,7 @@ int main(int argc, char** argv)
 
         timer[FORCE] += computeForce(&param, &atom, &neighbor, &stats);
 #ifdef COMPUTE_STATS
-        computeStats(&param, &atom, &neighbor, &stats);
+        computeStats(&param, &atom, &neighbor, &stats, reneigh);
 #endif
         timer[REVERSE] += reverse(&comm, &atom, &param);
         {
@@ -563,6 +563,12 @@ int main(int argc, char** argv)
     }
     barrierComm();
     timer[TOTAL] = getTimeStamp() - timer[TOTAL];
+#ifdef COMPUTE_STATS
+    // The statistics are collected outside of the timed regions
+    timer[TOTAL] -= stats.time;
+    // MPI: the wait for the slowest force call, otherwise in the communication after it
+    timer[REVERSE] += stats.force_wait;
+#endif
     computeThermo(-1, &param, &atom);
     timer[REST] = timer[TOTAL] - timer[FORCE] - timer[NEIGH] - timer[BALANCE] -
                   timer[FORWARD] - timer[REVERSE];
@@ -707,7 +713,7 @@ int main(int argc, char** argv)
     }
 
 #ifdef COMPUTE_STATS
-    displayStatistics(&atom, &param, &stats, timer);
+    displayStatistics(&param, &stats, timer);
 #endif
 
 #ifdef CUDA_TARGET

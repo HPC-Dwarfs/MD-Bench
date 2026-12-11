@@ -149,9 +149,27 @@ Must be set explicitly; common values: `gfx90a` (MI250X), `gfx940` (MI300A),
 - `XTC_OUTPUT`: Enable XTC trajectory output (GROMACS file format)
 - `MEM_TRACER`: Trace memory addresses for cache simulation (true or false)
 - `INDEX_TRACER`: Trace indexes and distances for gather-MD analysis (true or false)
-- `COMPUTE_STATS`: Compute and print additional runtime statistics. The C kernels (the
-verletlist kernel with `--force-simd autovec` and the cluster-pair reference kernel) also
-count the pairs inside and outside of the cut-off.
+- `COMPUTE_STATS`: Compute and print kernel statistics. After every force call,
+`computeStats()` replays the work of the selected kernel on its neighbor lists, outside of
+the timed kernel (its time is excluded from the timers; with MPI the ranks wait for each
+other before it, and the wait for the slowest force call is counted in the reverse
+communication time): SIMD (GPU: warp) iterations,
+lanes inside/outside of the cut-off or masked, cluster pairs, the data loaded and stored
+per list entry, per i (atom or i-cluster) and per atom, and the useful data volume. The
+scalar ghost pass of the eight-shell method (`-method 2`) is reported on its own line and
+included in the data volume and flops.
+Auto-vectorized kernels are assumed to use the SIMD width of the build's ISA. After every
+neighbor list build it also reports the overlap of consecutive neighbor lists: the share and
+average number of j entries also in the previous atom's (i-cluster's) list, the cumulative
+share also in one of the previous k lists, the share in no earlier list and the working set
+W(d): the distinct j (and their data) over d consecutive atoms (i-clusters). It also reports
+the resident data of a force call (local atoms, ghost atoms, neighbor lists), the ghost
+atoms per local atom and the share of list entries that point to ghosts, the arithmetic
+intensity (flops per pair from the source formula, assuming div/rcp/rsqrt as one flop and FMA
+as two, over the useful data volume, for all computed lanes and for the pairs within the
+cut-off), the work per OpenMP thread (replaying a static schedule, with more than one thread)
+and per MPI rank (with more than one rank), and the index distance |j - i| of the neighbors
+with the share of list entries that follow j - 1 (neighbors consecutive in memory).
 
 The former build options `LJ_COMB_RULE`, `ACCURATE_RECIPROCAL`, `KERNEL_PREFETCH`,
 `SORT_ATOMS`, `USE_SIMD_KERNEL`/`SIMD_COMPRESS`, `USE_SIMD_NEIGHBOR`, `LJ_TABLE_INDEX`,

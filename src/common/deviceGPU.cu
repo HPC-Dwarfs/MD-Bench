@@ -34,6 +34,14 @@ void initDeviceContext(void)
     cuda_assert("cudaDeviceSetup", cudaSetDevice(0));
 }
 
+// Lanes of a warp (wavefront) of device 0
+int deviceWarpSize(void)
+{
+    int ws = 32;
+    cuda_assert("deviceWarpSize", cudaDeviceGetAttribute(&ws, cudaDevAttrWarpSize, 0));
+    return ws;
+}
+
 void* allocateGPU(size_t bytesize)
 {
     void* ptr;

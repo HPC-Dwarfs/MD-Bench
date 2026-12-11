@@ -94,7 +94,6 @@ double RULE_VARIANT_NAME(
             for (int k = 0; k < numneighs; k++) {
                 const int cj    = neighs(neighbor->neighbors, ci, k, nbM, neighbor);
                 int cj_vec_base = CJ_VECTOR3_BASE_INDEX(cj);
-                int any         = 0;
                 MD_FLOAT* cj_x  = &atom->cl_x[cj_vec_base];
                 MD_FLOAT* cj_f  = &f[cj_vec_base];
                 // Energy weight 1/2: full lists, ghost pairs also computed elsewhere
@@ -206,18 +205,8 @@ double RULE_VARIANT_NAME(
                                 fix += delx * force;
                                 fiy += dely * force;
                                 fiz += delz * force;
-                                any = 1;
-                                addStat(stats->atoms_within_cutoff, 1);
-                            } else {
-                                addStat(stats->atoms_outside_cutoff, 1);
                             }
                         }
-                    }
-
-                    if (any != 0) {
-                        addStat(stats->clusters_within_cutoff, 1);
-                    } else {
-                        addStat(stats->clusters_outside_cutoff, 1);
                     }
 
                     ci_f[CL_X_INDEX_3D(cii)] += fix;
@@ -225,11 +214,6 @@ double RULE_VARIANT_NAME(
                     ci_f[CL_Z_INDEX_3D(cii)] += fiz;
                 }
             }
-
-            addStat(stats->calculated_forces, 1);
-            addStat(stats->num_neighs, numneighs);
-            addStat(stats->force_iters,
-                (long long int)((double)numneighs * CLUSTER_M / CLUSTER_N));
         }
         threadForcesReduce(atom, nf);
         LIKWID_MARKER_STOP("force");
@@ -363,8 +347,5 @@ void RULE_VARIANT_NAME(
                 cs_f[CL_Z_INDEX_3D(css)] += fiz;
             }
         }
-        // addStat(stats->calculated_forces, 1);
-        // addStat(stats->num_neighs, numneighs);
-        // addStat(stats->force_iters, (long long int)((double)numneighs));
     }
 }

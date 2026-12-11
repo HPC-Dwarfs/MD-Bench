@@ -471,13 +471,6 @@ extern "C" double computeForceLJCuda(
     cuda_assert("computeForceLJ_cuda", cudaDeviceSynchronize());
     LIKWID_MARKER_STOP("force");
 
-#ifdef COMPUTE_STATS
-    for (int ci = 0; ci < atom->Nclusters_local; ci++) {
-        addStat(stats->calculated_forces, 1);
-        addStat(stats->num_neighs, neighbor->numneigh[ci]);
-    }
-#endif
-
     double E = getTimeStamp();
     // Half lists have every pair once (ghost forces are folded back), full lists twice
     storeDeviceEnergies(param,
@@ -650,13 +643,6 @@ extern "C" double computeForceLJCudaRef(
     cuda_assert("computeForceLJCudaRef", cudaPeekAtLastError());
     cuda_assert("computeForceLJCudaRef", cudaDeviceSynchronize());
     LIKWID_MARKER_STOP("force");
-
-#ifdef COMPUTE_STATS
-    for (int ci = 0; ci < atom->Nclusters_local; ci++) {
-        addStat(stats->calculated_forces, 1);
-        addStat(stats->num_neighs, neighbor->numneigh[ci]);
-    }
-#endif
 
     double E = getTimeStamp();
     storeDeviceEnergies(param,
