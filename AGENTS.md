@@ -133,6 +133,7 @@ into `DEFINES` and the binary tag:
 - `GPU_ARCH`: Target GPU architecture for HIPCC (AMD) builds; **required, no default**. Common values: `gfx90a` (MI250X), `gfx940` (MI300A), `gfx942` (MI300X), `gfx1030` (RX 6800 XT)
 - `CLUSTER_PAIR_KERNEL`: Kernel variant for the clusterpair scheme (auto/4xN/2xNN/2xN/gpusimple/supercluster)
 - `CLUSTER_PIPELINE`: software pipeline of the j-loop of the SIMD 2xNN kernel (true/false, default true; see `jStep()` in `force_lj_2xnn.c`)
+- `SIMD_RECIPROCAL`: form of 1/r^2 in the explicit-SIMD kernels (`default`/`nr`/`nr1`/`estimate`/`div`; single precision, AVX512/SVE/SVE2; see `config.mk` and `simd_math.h`)
 - `ASM_SYNTAX`: Assembly syntax for generated `.s` files on X86 (`intel`/`att`), passed to the compiler as `-masm=`; ignored on ARM
 - `ENABLE_LIKWID`: Enable LIKWID performance counter instrumentation
 

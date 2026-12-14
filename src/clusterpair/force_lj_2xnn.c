@@ -94,6 +94,15 @@ static inline void load2xnnJRest(JData* jd, const Atom* atom, const int cj)
     (void)sca;
 }
 
+// Coordinates and the rest of the j-cluster in one call (used by iClusterFull2xnn)
+static inline JData load2xnnJData(const Atom* atom, const int cj)
+{
+    JData jd;
+    load2xnnJCoords(&jd, atom, cj);
+    load2xnnJRest(&jd, atom, cj);
+    return jd;
+}
+
 /* Rows of one entry of the diagonal mask table (the entries are selected by which
  * of the i-cluster halves is the j-cluster). */
 #define DIAG_MASK_ROWS (CLUSTER_M / 2)

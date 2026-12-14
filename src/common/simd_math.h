@@ -116,4 +116,45 @@ static inline MD_SIMD_FLOAT simd_real_rsqrt_noaccurate(MD_SIMD_FLOAT a)
 #define SIMD_RECIPROCAL simd_real_reciprocal
 #define SIMD_RSQRT      SIMD_RSQRT_ESTIMATE
 #endif
+
+/* Fixed form of the reciprocal (1/r^2) in every kernel copy, independent of --accurate-recip;
+ * set by SIMD_RECIPROCAL in config.mk (make/options.mk maps it to RECIP_FORCE).
+ *   RECIP_FORCE=1  estimate + Newton-Raphson (x86: rcp14 + 1 step; SVE: frecpe + 2 frecps)
+ *   RECIP_FORCE=2  estimate only (x86: rcp14, 14 bits; SVE: frecpe, 8 bits)
+ *   RECIP_FORCE=3  division (x86: vdivps; SVE: fdiv)
+ *   RECIP_FORCE=4  SVE only: frecpe + 1 frecps (16 bits) */
+#if defined(RECIP_FORCE) && PRECISION == 1 && !defined(USE_SCALAR_KERNEL)
+static inline MD_SIMD_FLOAT simd_recip_forced(MD_SIMD_FLOAT a)
+{
+#if defined(__ARM_FEATURE_SVE)
+    svbool_t pg = svptrue_b32();
+#if RECIP_FORCE == 3
+    return svdiv_f32_x(pg, svdup_f32(1.0f), a);
+#else
+    svfloat32_t x = svrecpe_f32(a);
+#if RECIP_FORCE == 1 || RECIP_FORCE == 4
+    x = svmul_f32_x(pg, x, svrecps_f32(a, x));
+#endif
+#if RECIP_FORCE == 1
+    x = svmul_f32_x(pg, x, svrecps_f32(a, x));
+#endif
+    return x;
+#endif
+#elif defined(__ISA_AVX512__)
+#if RECIP_FORCE == 3
+    return _mm512_div_ps(_mm512_set1_ps(1.0f), a);
+#else
+    __m512 x = _mm512_rcp14_ps(a);
+#if RECIP_FORCE == 1
+    x = _mm512_mul_ps(x, _mm512_fnmadd_ps(a, x, _mm512_set1_ps(2.0f)));
+#endif
+    return x;
+#endif
+#else
+#error "RECIP_FORCE: SVE or AVX-512 single precision only"
+#endif
+}
+#undef SIMD_RECIPROCAL
+#define SIMD_RECIPROCAL simd_recip_forced
+#endif
 #endif

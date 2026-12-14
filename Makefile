@@ -24,6 +24,15 @@ SVE_VECTOR_BITS ?= 128
 OPTS += -msve-vector-bits=$(SVE_VECTOR_BITS)
 endif
 endif
+# SIMD_RECIPROCAL=div on x86: with -ffast-math, Clang and GCC replace the division by the
+# reciprocal estimate + Newton-Raphson; these flags keep the vdivps (ICX keeps it as is).
+ifeq ($(strip $(SIMD_RECIPROCAL))-$(strip $(ISA)),div-X86)
+ifeq ($(strip $(TOOLCHAIN)),CLANG)
+OPTS += -mrecip=none
+else ifeq ($(strip $(TOOLCHAIN)),GCC)
+OPTS += -mno-recip
+endif
+endif
 INCLUDES  += -I$(CURDIR)/$(SRC_DIR) -I$(CURDIR)/$(COMMON_DIR)
 VPATH     = $(SRC_DIR) $(COMMON_DIR) $(CUDA_DIR)
 ASM       = $(patsubst $(SRC_DIR)/%.c, $(BUILD_DIR)/%.s,$(wildcard $(SRC_DIR)/*.c))

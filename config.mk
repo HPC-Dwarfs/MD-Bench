@@ -61,6 +61,21 @@ CLUSTER_RSQ_CLAMP ?= true
 # Software pipeline of the j-loop of the SIMD 2xNN cluster-pair kernel (see jStep())
 CLUSTER_PIPELINE ?= true
 
+# Form of the reciprocal (1/r^2) in the explicit-SIMD force kernels (SIMD_RECIPROCAL in
+# common/simd_math.h; single precision with AVX512, SVE or SVE2):
+#   default   chosen at run time: --accurate-recip (default) refines the hardware estimate
+#             with Newton-Raphson on x86, --no-accurate-recip uses it alone; SVE divides
+#   nr        estimate + Newton-Raphson to single precision (x86: vrcp14ps + 1 step;
+#             SVE: frecpe + 2 frecps)
+#   nr1       SVE only: frecpe + 1 frecps (about 16 bits)
+#   estimate  hardware estimate only (x86: vrcp14ps, 14 bits; SVE: frecpe, 8 bits)
+#   div       division (x86: vdivps; SVE: fdiv); the Makefile adds the flag that keeps
+#             the compiler from turning it back into an estimate (CLANG: -mrecip=none,
+#             GCC: -mno-recip)
+# Any value but default fixes the form in every kernel copy, and --accurate-recip has no
+# effect on it.
+SIMD_RECIPROCAL ?= default
+
 #Feature options
 OPTIONS =  -DALIGNMENT=64
 #OPTIONS +=  More options

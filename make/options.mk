@@ -183,6 +183,30 @@ ifeq ($(strip $(USE_SCALAR_KERNEL)),true)
     DEFINES += -DUSE_SCALAR_KERNEL
 endif
 
+# SIMD_RECIPROCAL (see config.mk): RECIP_FORCE selects the form in common/simd_math.h
+SIMD_RECIPROCAL_CODE_nr       := 1
+SIMD_RECIPROCAL_CODE_estimate := 2
+SIMD_RECIPROCAL_CODE_div      := 3
+SIMD_RECIPROCAL_CODE_nr1      := 4
+ifneq ($(strip $(SIMD_RECIPROCAL)),default)
+    ifeq ($(SIMD_RECIPROCAL_CODE_$(strip $(SIMD_RECIPROCAL))),)
+        $(error Invalid SIMD_RECIPROCAL=$(SIMD_RECIPROCAL), must be one of: default nr nr1 estimate div)
+    endif
+    ifneq ($(strip $(DATA_TYPE)),SP)
+        $(error SIMD_RECIPROCAL=$(SIMD_RECIPROCAL) needs DATA_TYPE=SP)
+    endif
+    ifeq ($(filter $(strip $(SIMD)),AVX512 SVE SVE2),)
+        $(error SIMD_RECIPROCAL=$(SIMD_RECIPROCAL) needs SIMD=AVX512, SVE or SVE2)
+    endif
+    ifeq ($(strip $(USE_SCALAR_KERNEL)),true)
+        $(error SIMD_RECIPROCAL=$(SIMD_RECIPROCAL) has no effect with USE_SCALAR_KERNEL=true)
+    endif
+    ifeq ($(strip $(SIMD_RECIPROCAL))-$(strip $(SIMD)),nr1-AVX512)
+        $(error SIMD_RECIPROCAL=nr1 is SVE only)
+    endif
+    DEFINES += -DRECIP_FORCE=$(SIMD_RECIPROCAL_CODE_$(strip $(SIMD_RECIPROCAL)))
+endif
+
 ifeq ($(strip $(USE_REFERENCE_KERNEL)),true)
     DEFINES += -DUSE_REFERENCE_KERNEL
 endif
