@@ -301,6 +301,17 @@ static inline MD_FLOAT simd_real_h_reduce_sum(MD_SIMD_FLOAT a)
 // so pairing it with base[idx[i]]/vals[i] (indexed by i, not by which lane
 // svpnext_b64() actually advanced to) mismatches values/indices with the
 // wrong lanes -- corrupts memory once any mask lane is inactive.
+// With NONATOMIC_SCATTER (SCATTER_ATOMIC=false) the update is a masked gather, subtract and
+// scatter, which is correct only without concurrent writers to the same atom (one thread
+// per process); otherwise each lane is updated with a scalar atomic.
+#ifdef NONATOMIC_SCATTER
+static inline void simd_real_masked_scatter_sub(
+    MD_FLOAT* base, MD_SIMD_INT vidx, MD_SIMD_FLOAT v, MD_SIMD_MASK mask)
+{
+    svfloat64_t cur = svld1_gather_s64index_f64(mask, base, vidx);
+    svst1_scatter_s64index_f64(mask, base, vidx, svsub_f64_x(mask, cur, v));
+}
+#else
 static inline void simd_real_masked_scatter_sub(
     MD_FLOAT* base, MD_SIMD_INT vidx, MD_SIMD_FLOAT v, MD_SIMD_MASK mask)
 {
@@ -317,6 +328,7 @@ static inline void simd_real_masked_scatter_sub(
         }
     }
 }
+#endif
 
 static inline MD_SIMD_INT simd_i32_load(const int* m)
 {

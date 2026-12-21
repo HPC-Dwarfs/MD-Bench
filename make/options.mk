@@ -173,6 +173,12 @@ else ifneq ($(strip $(CLUSTER_RSQ_CLAMP)),true)
     $(error Invalid CLUSTER_RSQ_CLAMP, must be true or false)
 endif
 
+ifeq ($(strip $(SCATTER_ATOMIC)),false)
+    DEFINES += -DNONATOMIC_SCATTER
+else ifneq ($(strip $(SCATTER_ATOMIC)),true)
+    $(error Invalid SCATTER_ATOMIC, must be true or false)
+endif
+
 ifeq ($(strip $(USE_SCALAR_KERNEL)),true)
     DEFINES += -DUSE_SCALAR_KERNEL
 endif

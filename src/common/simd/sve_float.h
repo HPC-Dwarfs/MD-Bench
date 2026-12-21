@@ -277,6 +277,17 @@ static inline MD_FLOAT simd_real_h_reduce_sum(MD_SIMD_FLOAT a)
 
 // Masked scatter-subtract (for half-neighbor lists). SVE has no atomic
 // scatter, so fall back to a scalar loop
+// With NONATOMIC_SCATTER (SCATTER_ATOMIC=false) the update is a masked gather, subtract and
+// scatter, which is correct only without concurrent writers to the same atom (one thread
+// per process); otherwise each lane is updated with a scalar atomic.
+#ifdef NONATOMIC_SCATTER
+static inline void simd_real_masked_scatter_sub(
+    MD_FLOAT* base, MD_SIMD_INT vidx, MD_SIMD_FLOAT v, MD_SIMD_MASK mask)
+{
+    svfloat32_t cur = svld1_gather_s32index_f32(mask, base, vidx);
+    svst1_scatter_s32index_f32(mask, base, vidx, svsub_f32_x(mask, cur, v));
+}
+#else
 static inline void simd_real_masked_scatter_sub(
     MD_FLOAT* base, MD_SIMD_INT vidx, MD_SIMD_FLOAT v, MD_SIMD_MASK mask)
 {
@@ -293,6 +304,7 @@ static inline void simd_real_masked_scatter_sub(
         }
     }
 }
+#endif
 
 static inline MD_SIMD_INT simd_i32_load(const int* m)
 {

@@ -15,6 +15,9 @@ OPT_SCHEME ?= verletlist
 ENABLE_LIKWID ?= false
 # Enable OpenMP parallelization (true or false)
 ENABLE_OPENMP ?= true
+# Scalar atomic update of the neighbor forces in the explicit-SIMD half-list Verlet kernel
+# (true), or a masked gather, subtract and scatter (false; AVX512/SVE only, requires one thread per process)
+SCATTER_ATOMIC ?= true
 # Enable MPI parallelization
 ENABLE_MPI ?= false
 # SP or DP

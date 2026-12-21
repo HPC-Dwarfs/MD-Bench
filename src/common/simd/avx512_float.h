@@ -264,6 +264,17 @@ static inline MD_SIMD_INT simd_i32_gather(MD_SIMD_INT vidx, int* base, const int
         return _mm512_i32gather_epi32(vidx, base, 8);
     }
 }
+// With NONATOMIC_SCATTER (SCATTER_ATOMIC=false) the update is a masked gather, subtract and
+// scatter, which is correct only without concurrent writers to the same atom (one thread
+// per process); otherwise each lane is updated with a scalar atomic.
+#ifdef NONATOMIC_SCATTER
+static inline void simd_real_masked_scatter_sub(
+    MD_FLOAT* base, MD_SIMD_INT vidx, MD_SIMD_FLOAT v, MD_SIMD_MASK mask)
+{
+    MD_SIMD_FLOAT cur = _mm512_mask_i32gather_ps(_mm512_setzero_ps(), mask, vidx, base, 4);
+    _mm512_mask_i32scatter_ps(base, mask, vidx, _mm512_sub_ps(cur, v), 4);
+}
+#else
 static inline void simd_real_masked_scatter_sub(
     MD_FLOAT* base, MD_SIMD_INT vidx, MD_SIMD_FLOAT v, MD_SIMD_MASK mask)
 {
@@ -277,6 +288,7 @@ static inline void simd_real_masked_scatter_sub(
         }
     }
 }
+#endif
 static inline MD_SIMD_FLOAT simd_real_sqrt(MD_SIMD_FLOAT v) { return _mm512_sqrt_ps(v); }
 static inline MD_SIMD_INT simd_i32_from_real(MD_SIMD_FLOAT v)
 {
